@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Removed
+- Removed `deepmd_jax.deprecated` and the `TrajDump` / `TrajDumpSimulation` exports; use `Simulation.run(..., dump_prefix=..., dump_interval=...)` instead.
+
+### Performance
+
+Compressed DP, DP-MP and DPLR public NVT simulation benchmarks on Perlmutter A100 40 GB GPUs (four GPUs/node), with fixed atoms/GPU and every-step NumPy trajectories. Dashed curves use `18891bc` with JAX 0.10.2; solid curves use the current source with JAX 0.12.0.1.
+
+<img src="docs/multi_gpu_comparison.png" width="520" alt="Previous and current DP, DP-MP and DPLR weak-scaling throughput on one to sixteen GPUs, with logarithmic axes.">
+
 ## 0.2.1
 
 ### Added

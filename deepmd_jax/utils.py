@@ -2,11 +2,13 @@ import jax.numpy as jnp
 import jax
 from jax import lax, vmap, jacfwd
 from functools import partial
+from typing import NamedTuple
 import numpy as np
 import flax.linen as nn
-import pickle, os
+import pickle, os, re
 from scipy.interpolate import PPoly, BPoly
 from jax.sharding import PartitionSpec as PSpec
+from jax.custom_batching import custom_vmap
 from . import _print as print, mesh
 
 @jax.jit
@@ -53,14 +55,47 @@ def concat(array_list, axis=0, K=1): # concatenate subarray into list of arrays 
 def tensor_3to6(x, axis, bias=0):
     return jnp.concatenate([x**2-bias, 2**0.5 * x * jnp.roll(x,shift=1,axis=axis)], axis=axis)
 
+def _map_atoms(fn, K, in_specs, out_specs):
+    return jax.shard_map(fn,mesh=mesh,in_specs=in_specs,out_specs=out_specs) if K>1 else fn
+
+def environment_matrix(sr_nm, x_n3m, use_2nd):
+    x_nm,y_nm,z_nm = x_n3m[:,0],x_n3m[:,1],x_n3m[:,2]
+    R = [sr_nm] + [3**.5*sr_nm*v for v in (x_nm,y_nm,z_nm)]
+    if use_2nd:
+        R += [3*sr_nm*(v**2-1/3) for v in (x_nm,y_nm,z_nm)] + [3*sr_nm*(2**.5*v*w) for v,w in ((x_nm,z_nm),(y_nm,x_nm),(z_nm,y_nm))]
+    return jnp.stack(R,axis=1)
+
+def invariant_features(T_nW, T_n3W, T_n6W, A, use_2nd):
+    T_nYW = concat([T_nW[:,None],T_n3W],axis=1)
+    T_axis_nYA = T_nYW[:,:,:A]
+    if use_2nd:
+        T_axis_nYA = concat([T_axis_nYA,tensor_3to6(T_n3W[:,:,A:2*A],axis=1)+T_n6W[:,:,A:2*A]],axis=1)
+        T_nYW = concat([T_nYW,T_n6W],axis=1)
+    return jnp.matmul(T_axis_nYA.swapaxes(1,2),T_nYW)
+
+def gather_neighbors(x_MX, nbr_Nm, groups=32):
+    N, m = nbr_Nm.shape
+    B = min(groups, max(1, N//groups))
+    n = -(-N//B)
+    nbr_Bnm = jnp.pad(nbr_Nm, ((0,B*n-N),(0,0)), constant_values=len(x_MX)).reshape(B,n,m)
+    x_BMX = jnp.broadcast_to(x_MX, (B,) + x_MX.shape)
+    return vmap(lambda x,i: x[i])(x_BMX, nbr_Bnm).reshape(B*n,m,*x_MX.shape[1:])[:N]
+
 def get_relative_coord(coord_N3, box_33, type_count, lattice_args, nbrs_nm=None, K=None):
-    x_n3m, r_nm = [], []
     K = 1 if nbrs_nm is None else (jax.device_count() if K is None else K)
+    specs = [[PSpec('atom')]*len(type_count) for _ in type_count]
+    return _map_atoms(lambda q,b,n:_relative_coord(q,b,type_count,lattice_args,n,K),K,
+        (PSpec(),PSpec(),specs),(specs,specs))(coord_N3,box_33,nbrs_nm)
+
+def _relative_coord(coord_N3, box_33, type_count, lattice_args, nbrs_nm, K):
+    if K>1:
+        coord_N3, box_33 = [lax.pcast(x,'atom',to='varying') for x in (coord_N3,box_33)]
+    x_n3m, r_nm = [], []
     coord_n3 = split(coord_N3, type_count, K=K)
     for i in range(len(type_count)):
         x, r = [], []
         for j in range(len(type_count)):
-            N, M = len(coord_n3[i]), len(coord_n3[j])
+            N, M = type_count[i], len(coord_n3[j])
             if N * M == 0:
                 M = M*lattice_args['lattice_max'] if nbrs_nm is None else nbrs_nm[i][j].shape[1]
                 x_N3M = jnp.ones((N, 3, M), dtype=coord_N3.dtype)
@@ -81,7 +116,8 @@ def get_relative_coord(coord_N3, box_33, type_count, lattice_args, nbrs_nm=None,
                     r_NM = jnp.linalg.norm(jnp.where(jnp.abs(x_N3M) > 1e-15, x_N3M, 1e-15), axis=1)
                 else:
                     ortho = True if lattice_args is None else lattice_args['ortho']
-                    x_N3M = shift(coord_n3[j][nbrs_nm[i][j]] - coord_n3[i][:,None], box_33, ortho).transpose(0,2,1)
+                    center_n3 = coord_n3[i] if K == 1 else lax.dynamic_slice_in_dim(coord_n3[i],lax.axis_index('atom')*N,N)
+                    x_N3M = shift(gather_neighbors(coord_n3[j], nbrs_nm[i][j],groups=max(1,32//K)) - center_n3[:,None], box_33, ortho).transpose(0,2,1)
                     r_NM = jnp.linalg.norm(jnp.where(jnp.abs(x_N3M) > 1e-15, x_N3M, 1e-15), axis=1) * (nbrs_nm[i][j] < len(coord_n3[j]))
                     x_N3M = x_N3M * (nbrs_nm[i][j] < len(coord_n3[j]))[:,None]
             x.append(x_N3M)
@@ -99,6 +135,62 @@ linear_init = nn.initializers.variance_scaling(0.05, "fan_in", "truncated_normal
 ones_init = nn.initializers.ones_init()
 zeros_init = nn.initializers.zeros_init()
 
+def fast_tf32(devices):
+    return bool(devices) and all(d.platform == 'gpu' and not re.search(r'\bH20\b',d.device_kind)
+        and (str(getattr(d,'compute_capability','')) == '8.0' or str(getattr(d,'compute_capability','')).startswith(('9.','10.'))) for d in devices)
+
+_FAST_TF32 = fast_tf32(jax.devices())
+
+def _dense_dot(a, b, dnums, precision=None, **kwargs):
+    def exact(a,b): return lax.dot_general(a,b,dnums,precision=precision,**kwargs)
+    if (_FAST_TF32 and not jax.config.x64_enabled and a.dtype == b.dtype == jnp.float32
+            and a.ndim > 0 and b.ndim == 2 and a.shape[-1] == b.shape[0]
+            and tuple(dnums[0][1]) == (0,) and tuple(dnums[0][0]) == (a.ndim-1,) and not any(dnums[1])
+            and kwargs.get('preferred_element_type') in (None,jnp.float32)
+            and precision is None and jax.config.jax_default_matmul_precision == 'float32'):
+        def fast(a,b):
+            C = max(4,-(-a.shape[-1]//2)*2)
+            a = jnp.pad(a,((0,0),)*(a.ndim-1)+((0,C-a.shape[-1]),)).reshape(a.shape[:-1]+(C//2,2))
+            b = jnp.pad(b,((0,C-b.shape[0]),(0,0))).reshape(C//2,2,b.shape[-1])
+            # Avoid Shardy dropping algorithms on canonical matrix dots.
+            return lax.dot_general(a,b,(((a.ndim-2,a.ndim-1),(0,1)),((),())),precision='TF32_TF32_F32_X3',**kwargs)
+        return lax.platform_dependent(a,b,default=exact,cuda=fast)
+    return exact(a,b)
+
+Dense = partial(nn.Dense, dot_general=_dense_dot)
+
+def embedding_polynomial(x_nm, coeff_nm6W):
+    x_nm = x_nm.astype(jnp.result_type(x_nm, coeff_nm6W))
+    return lax.polynomial(x_nm[...,None], [coeff_nm6W[...,i,:] for i in range(5,-1,-1)])
+
+@custom_vmap
+def _extra_matmul_batch(R,E):return jnp.array(False)
+@_extra_matmul_batch.def_vmap
+def _extra_matmul_batch_rule(size,batched,R,E):return jnp.array(True),False
+
+_tf32_matmul = partial(jnp.matmul,precision='TF32_TF32_F32_X3')
+
+@jax.custom_jvp
+def _batched_accumulate(R_nXm, E_nmW):return lax.optimization_barrier(_tf32_matmul(R_nXm,E_nmW))
+
+@_batched_accumulate.defjvp
+def _batched_accumulate_jvp(primals, tangents):
+    R, E = primals; dR, dE = tangents
+    return _batched_accumulate(R,E), _batched_accumulate(dR,E) + _batched_accumulate(R,dE)
+
+_batched_accumulate = jax.checkpoint(_batched_accumulate)
+
+@jax.checkpoint
+def embedding_accumulate(R_nXm, E_nmW):
+    if (_FAST_TF32 and R_nXm.size and E_nmW.size and not jax.config.x64_enabled and R_nXm.dtype == E_nmW.dtype == jnp.float32
+            and jax.config.jax_default_matmul_precision == 'float32'):
+        def fast(R,E):
+            # Only fusion/checkpoint boundaries differ under vmap, not arithmetic.
+            batched=_extra_matmul_batch(lax.stop_gradient(R),lax.stop_gradient(E))
+            return lax.cond(batched,_batched_accumulate,_tf32_matmul,R,E)
+        return lax.platform_dependent(R_nXm,E_nmW,default=jnp.matmul,cuda=fast)
+    return R_nXm @ E_nmW
+
 MEM_CAP = None
     
 class embedding_net(nn.Module):
@@ -110,23 +202,24 @@ class embedding_net(nn.Module):
     def __call__(self, x, compress=False, reducer=None):
         if not compress:
             for i in range(len(self.widths)):
+                if i: x = lax.optimization_barrier(x)
                 if i == 0 and self.in_bias_only:
                     x = nn.tanh(x + self.param('bias',zeros_init,(self.widths[0],)))
                 elif i == 0:
-                    x = nn.tanh(nn.Dense(self.widths[i], kernel_init=he_init, bias_init=std_init)(x))
+                    x = nn.tanh(Dense(self.widths[i], kernel_init=he_init, bias_init=std_init)(x))
                 else:
                     Z = self.widths[i] / self.widths[i-1]
                     assert Z.is_integer() or (1/Z).is_integer()
                     x_prev = jnp.repeat(x, int(Z), axis=-1) if Z.is_integer() else x.reshape(x.shape[:-1]+(int(1/Z),int(x.shape[-1]*Z))).mean(-2)
                     if self.out_linear_only and i == len(self.widths) - 1:
-                        x = jnp.repeat(nn.Dense(self.widths[i-1], kernel_init=linear_init, use_bias=False)(x), int(Z), axis=-1)
+                        x = jnp.repeat(Dense(self.widths[i-1], kernel_init=linear_init, use_bias=False)(x), int(Z), axis=-1)
                     else:
-                        x = nn.tanh(nn.Dense(self.widths[i], kernel_init=he_init, bias_init=std_init)(x))
+                        x = nn.tanh(Dense(self.widths[i], kernel_init=he_init, bias_init=std_init)(x))
                         if i in self.dt_layers:
                             x = x * self.param('dt'+str(i), embed_dt_init, (self.widths[i],)) + x_prev
                         else:
                             x += x_prev
-            return x if reducer is None else reducer @ x
+            return x if reducer is None else embedding_accumulate(reducer, x)
         else:
             srmin = self.variable('compress_var', 'srmin').value
             srmax = self.variable('compress_var', 'srmax').value
@@ -146,13 +239,13 @@ class embedding_net(nn.Module):
                 def body(inputs):
                     idx, x0, reducer = inputs
                     coeff = poly_coeff[idx]
-                    embed = sum([coeff[...,i,:] * x0[...,None]**(5-i) for i in range(6)])
-                    return reducer @ embed
+                    embed = embedding_polynomial(x0, coeff)
+                    return embedding_accumulate(reducer, embed)
                 return lax.map(body, [idx,x0,reducer]).reshape(-1,reducer.shape[-2],poly_coeff.shape[-1])[:x.shape[0]]
             else:
                 coeff = poly_coeff[idx]
-                embed = sum([coeff[...,i,:] * x0[...,None]**(5-i) for i in range(6)])
-                return reducer @ embed if reducer is not None else embed    
+                embed = embedding_polynomial(x0, coeff)
+                return embedding_accumulate(reducer, embed) if reducer is not None else embed
 
 class fitting_net(nn.Module):
     widths: list
@@ -161,7 +254,7 @@ class fitting_net(nn.Module):
     def __call__(self, x):
         for i in range(len(self.widths)):
             x_prev = x
-            x = nn.tanh(nn.Dense(self.widths[i], kernel_init=original_init, bias_init=std_init)(x))
+            x = nn.tanh(Dense(self.widths[i], kernel_init=original_init, bias_init=std_init)(x))
             if i > 0 and self.widths[i] == self.widths[i-1]:
                 dt = self.param('dt'+str(i), fit_dt_init, (self.widths[i],))
                 x = x * dt + x_prev 
@@ -173,21 +266,95 @@ class linear_norm(nn.Module):
     width: int
     @nn.compact
     def __call__(self, x, params_only=False):
-        dense = nn.Dense(self.width, kernel_init=linear_init, use_bias=False)
+        dense = Dense(self.width, kernel_init=linear_init, use_bias=False)
         y, norm = dense(x), self.param('norm',ones_init,(1,))
         return (dense.get_variable('params','kernel'), norm) if params_only else y * norm
 
-def mp_neighbor_fields(T_n4C, W_DE, norm_s_1, W_CE, norm_v_1, nbr_nm, L, K):
-    # Communicate compact features; project each shard's VJP back before reducing.
-    def project(T_n4C, W_DE, norm_s_1, W_CE, norm_v_1, nbr_nm):
-        T_nD = (T_n4C[:,:,None]*T_n4C[:,:,:4,None]).sum(1).reshape(-1,4*T_n4C.shape[-1])
-        S_nE, V_n3E = (T_nD @ W_DE)*norm_s_1, (T_n4C[:,1:] @ W_CE)*norm_v_1
-        return (S_nE[nbr_nm], V_n3E[nbr_nm]) if nbr_nm is not None else (jnp.repeat(S_nE,L,axis=0)[None], jnp.repeat(V_n3E,L,axis=0)[None])
-    if K > 1 and hasattr(lax,'pcast'):
-        def local(T_n4C, *args): return project(lax.pcast(T_n4C,'atom',to='varying'), *args)
-        return jax.shard_map(local, mesh=mesh, in_specs=(PSpec(),)*5+(PSpec('atom'),),
-                             out_specs=(PSpec('atom'),)*2)(T_n4C, W_DE, norm_s_1, W_CE, norm_v_1, nbr_nm)
-    return project(T_n4C, W_DE, norm_s_1, W_CE, norm_v_1, nbr_nm)
+class Neighbors(NamedTuple):
+    # Keep typed indices and cached MP connectivity together on rollback.
+    idx_nm: list
+    order_nm: list = None
+
+MPNeighbors = Neighbors # Compatibility with existing neighbor-state snapshots.
+
+class MPOrder(NamedTuple):
+    perm_nm: object
+    peer_mask: object
+
+def neighbor_spec(nbrs):
+    return jax.tree.map(lambda x:MPOrder(PSpec('atom'),PSpec()) if isinstance(x,MPOrder) else PSpec('atom'),
+        nbrs,is_leaf=lambda x:isinstance(x,MPOrder))
+
+def neighbor_data(nbrs_nm):
+    return nbrs_nm if isinstance(nbrs_nm,Neighbors) else Neighbors(nbrs_nm)
+
+def _neighbor_indices(idx_nm, M):
+    idx_l = jnp.where(idx_nm<0,idx_nm+M,idx_nm).reshape(-1)
+    return jnp.where((idx_l>=0)&(idx_l<M),idx_l,M)
+
+def neighbor_order(idx_nm, M, K=1):
+    idx_l, order_l = lax.sort_key_val(_neighbor_indices(idx_nm,M),jnp.arange(idx_nm.size),is_stable=False)
+    peers = jnp.zeros(K-1,bool)
+    if K>1:
+        cuts_K1 = jnp.searchsorted(idx_l,jnp.arange(K+1,dtype=idx_l.dtype)*(M//K),method='scan_unrolled')
+        peers = (cuts_K1[1:]>cuts_K1[:-1])[(lax.axis_index('atom')-jnp.arange(1,K))%K]
+        # Agree globally so every rank executes the same collectives.
+        peers = lax.pmax(peers.astype(jnp.int32),'atom')!=0
+    return MPOrder(order_l.reshape(idx_nm.shape),peers)
+
+def gather_features(x_mX, idx_nm, order_nm=None):
+    # Solve [I,0;-G,I] so JAX uses sorted G.T without a manual AD rule.
+    M, shape = len(x_mX), x_mX.shape[1:]
+    if M == 0: return jnp.zeros(idx_nm.shape+shape,x_mX.dtype)
+    def gather(x):return x.at[idx_nm].get(mode='fill',fill_value=0).reshape((idx_nm.size,)+shape)
+    def matvec(v):return jnp.concatenate([v[:M],v[M:]-gather(v[:M])])
+    def solve(_,v):return jnp.concatenate([v[:M],v[M:]+gather(v[:M])])
+    def transpose_solve(_,v):
+        idx_l = _neighbor_indices(idx_nm,M)
+        if order_nm is None:
+            idx_l, order_l = lax.sort_key_val(idx_l,jnp.arange(idx_l.size),is_stable=False)
+        else:
+            order_l = getattr(order_nm,'perm_nm',order_nm).reshape(-1)
+            idx_l = idx_l[order_l]
+        g_mX = jax.ops.segment_sum(v[M:][order_l],idx_l,num_segments=M,indices_are_sorted=True)
+        return jnp.concatenate([v[:M]+g_mX,v[M:]])
+    b_lX = jnp.concatenate([x_mX,jnp.zeros((idx_nm.size,)+shape,x_mX.dtype)])
+    return lax.custom_linear_solve(matvec,b_lX,solve,transpose_solve)[M:].reshape(idx_nm.shape+shape)
+
+def exchange_offsets(x_nX, required_K, axis_name='atom'):
+    '''Gather peer blocks using a globally agreed relative-offset mask.'''
+    n, K, shape = len(x_nX), len(required_K), x_nX.shape[1:]
+    if K == 1:return jnp.where(required_K[0],x_nX,0)
+    if n == 0:return jnp.zeros((0,)+shape,x_nX.dtype)
+    def exchange(x_nX):
+        blocks_KnX = [jnp.where(required_K[0],x_nX,0)]
+        for offset in range(1,K):
+            perm = tuple((i,(i+offset)%K) for i in range(K))
+            blocks_KnX.append(lax.cond(required_K[offset],lambda x,perm=perm:lax.ppermute(x,axis_name,perm),jnp.zeros_like,x_nX))
+        bank_KnX = jnp.stack(blocks_KnX)
+        return bank_KnX.at[(lax.axis_index(axis_name)-jnp.arange(K))%K].get(unique_indices=True).reshape((K*n,)+shape)
+    return lax.cond(required_K.all(),lambda x:lax.all_gather(x,axis_name,axis=0,tiled=True),exchange,x_nX)
+
+def message_fields(T_n4C, fields, K):
+    if not fields:return []
+    if any(f[6].size==0 for f in fields):
+        values = iter(message_fields(T_n4C,[f for f in fields if f[6].size],K))
+        return [next(values) if f[6].size else jnp.empty((f[6].shape[0],f[6].shape[-1],f[7].shape[-1]),
+            jnp.result_type(T_n4C,*f[:4],*f[6:])) for f in fields]
+    def project(T_N4C, fields):
+        T_ND = (T_N4C[:,:,:4].swapaxes(1,2)@T_N4C).reshape(-1,4*T_N4C.shape[-1])
+        out = []
+        for W_DE,norm_s_1,W_CE,norm_v_1,nbr_nm,order_nm,R_n3m,S_n1E,V_n31E in fields:
+            S_NE = (T_ND@W_DE)*norm_s_1
+            SV_N4E = jnp.concatenate([S_NE[:,None],(T_N4C[:,1:]@W_CE)*norm_v_1],axis=1)
+            SV_nm4E = gather_features(SV_N4E,nbr_nm,order_nm) if nbr_nm is not None else jnp.repeat(SV_N4E,R_n3m.shape[-1]//max(1,len(T_N4C)),axis=0)[None]
+            out.append(S_n1E+SV_nm4E[:,:,0]+(R_n3m[...,None]*(V_n31E+SV_nm4E[:,:,1:].transpose(0,2,1,3))).sum(1))
+        return out
+    needed = jnp.array([getattr(f[5],'peer_mask',(True,)*(K-1)) for f in fields]).any(0)
+    specs = [(PSpec(),)*4+(PSpec('atom'),neighbor_spec(f[5]))+(PSpec('atom'),)*3 for f in fields]
+    def local(T_n4C,fields,needed):
+        return project(exchange_offsets(T_n4C,jnp.concatenate([jnp.ones(1,bool),needed])),fields)
+    return _map_atoms(local,K,(PSpec('atom'),specs,PSpec()),[PSpec('atom')]*len(fields))(T_n4C,fields,needed)
 
 def get_p3mlr_grid_size(box3, beta, resolution=5): # resolution=10 for better accuracy
     M = tuple((box3*beta*resolution).astype(int))
@@ -211,12 +378,9 @@ def get_p3mlr_fn(box3_ref, beta, M=None, resolution=5): # PPPM long range with T
     def p3mlr_fn(coord_N3, q_N, box3): # coord in Angstrom, q in elementary charge, returns energy in eV
         kgrid = 2*jnp.pi/box3[:,None,None,None] * kint
         ksquare = (kgrid ** 2).sum(0)
-        z = kgrid * (box3/M3)[:,None,None,None] / 2
-        # Use safe operands so divisions by zero at k=0 don't poison the gradient.
-        z_nz = z != 0
-        z_safe = jnp.where(z_nz, z, 1.)
-        sinz = jnp.sin(z)
-        w3k = jnp.prod(jnp.where(z_nz, (jnp.sin(z_safe)/z_safe)**3, 1.), axis=0)
+        z = kint.astype(kgrid.dtype) / MM
+        sinz = jnp.sin(jnp.pi*z)
+        w3k = jnp.prod(jnp.sinc(z)**3, axis=0)
         Sk = (jnp.prod(1 - sinz**2 + 2/15*sinz**4, axis=0))**2
         k_nz = ksquare != 0
         ksquare_safe = jnp.where(k_nz, ksquare, 1.)
@@ -239,7 +403,7 @@ def get_p3mlr_fn(box3_ref, beta, M=None, resolution=5): # PPPM long range with T
         # the following step may cause a bit speed loss under multi-gpu, but I haven't figured out why
         E = (kfactor * (skfactor*skfactor.conj()).real).sum()
         return E
-    if jax.process_count() > 1 and hasattr(lax,'pcast'):
+    if jax.process_count() > 1:
         # Keep the mesh local; reconcile roundoff in both energy and gradients.
         def replicated(coord_N3, q_N, box3):
             return lax.pmean(p3mlr_fn(*[lax.pcast(a,'atom',to='varying') for a in (coord_N3,q_N,box3)]),'atom')
@@ -360,8 +524,8 @@ def reorder_by_device(coord, type_idx, K=None):
     if K is None:
         K = jax.device_count()
     type_idx = np.asarray(type_idx)
-    perm = np.argsort(type_idx, kind='stable')
-    coord = coord[perm]
+    perm = np.argsort(type_idx,kind='stable')
+    if not np.array_equal(perm,np.arange(len(perm))):coord = jnp.take(coord,perm,axis=0,unique_indices=True)
     if K == 1:
         return coord
     type_count = (np.bincount(type_idx, minlength=int(type_idx.max()) + 1)
@@ -451,12 +615,12 @@ def atomic_inverse_perm(type_idx, nsel):
         [np.where(type_idx == t)[0] for t in nsel])
     return np.argsort(sorted_nsel, kind='stable')
 
-def get_mask_by_device(type_count, sharded=True):
+def get_mask_by_device(type_count, sharded=True, K=None):
     '''
         For multiple-device partitioning, ghost atoms are padded.
         Returns a binary mask indicating the valid atoms, optionally sharded by device.
     '''
-    K = jax.device_count()
+    K = jax.device_count() if K is None else K
     mask = np.concatenate([
                 np.concatenate([np.ones(count, dtype=bool),
                         np.zeros((-count%K,), dtype=bool)

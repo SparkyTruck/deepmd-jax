@@ -11,12 +11,85 @@ centroid follows the Parrinello-Rahman barostat flow.
 """
 
 import jax
+from jax import vmap
+from jax.sharding import PartitionSpec as PSpec
 import jax.numpy as jnp
 import numpy as np
 import jax_md
+import flax.linen as nn
 from jax_md import simulate
+from functools import partial
+from .routine import force_stress as _force_stress
+from .utils import Neighbors, MPOrder, neighbor_data, neighbor_order, _map_atoms
 
 HBAR = 6.582119569e-16 * 1e15  # reduced Planck's constant, eV*fs
+
+def pack_neighbors(nbrs_nm, counts, use_mp):
+    '''Pack independent frames by type, padding once per type, on neighbor rebuilds.'''
+    K = jax.device_count()
+    indices = neighbor_data(nbrs_nm).idx_nm
+    P = indices[0][0].shape[0]
+    padded = [-(-P*n//K)*K for n in counts]
+    packed = []
+    for i,ni in enumerate(counts):
+        row = []
+        for j,nj in enumerate(counts):
+            n = indices[i][j][:,:ni]
+            n = jnp.where(n<0,n+indices[j][j].shape[1],n)
+            M = padded[j]
+            n = jnp.where((n>=0)&(n<nj),n+jnp.arange(P)[:,None,None]*nj,M).reshape(P*ni,n.shape[-1])
+            row.append(jnp.pad(n,((0,-len(n)%K),(0,0)),constant_values=M))
+        packed.append(row)
+    def order(n,M):
+        return _map_atoms(lambda n:neighbor_order(n,M,K),K,PSpec('atom'),MPOrder(PSpec('atom'),PSpec()))(n)
+    return Neighbors(packed,[[order(n,padded[j]) for j,n in enumerate(row)] for row in packed] if use_mp else None)
+
+def apply_graphs(model, variables, coord_PN3, box_33, static_args, nbrs_nm):
+    '''Evaluate packed independent graphs; average energies or restore atomic outputs.'''
+    P = len(coord_PN3)
+    if nbrs_nm is None:
+        pred = vmap(lambda q:model.apply(variables,q,box_33,static_args)[0])(coord_PN3)
+    else:
+        static = nn.FrozenDict(dict(static_args,type_idx=tuple(np.tile(static_args['type_idx'],P)),use_neighborlist=jax.device_count()==1))
+        pred = model.apply(variables,coord_PN3.reshape(-1,3),box_33,static,nbrs_nm)[0]
+        if model.params['atomic']:pred = pred.reshape((P,-1)+pred.shape[1:])
+    return pred if model.params['atomic'] else pred.sum()/P
+
+def stack_typed_nbrs_per_bead(typed_nbr_fn, real_pos_PN3, box, n_bead):
+    '''Build one stacked TypedNeighborList covering all P beads.
+
+    Allocates each bead with a shared knbr (the per-bead max), then uses
+    `update` for replicas 1..P-1 so all replicas share `allocate`'s closures
+    and the resulting pytrees can be stacked along a leading P axis.
+    '''
+    # Suppress per-bead "Neighborlist allocated" log lines; print one summary
+    # below once the shared capacity is fixed.
+    import builtins
+    _orig_print = builtins.print
+    builtins.print = lambda *a, **k: None
+    try:
+        knbr_shared = typed_nbr_fn.allocate(real_pos_PN3[0], box=box).knbr
+        for k in range(1,n_bead):
+            knbr_shared = np.maximum(knbr_shared,typed_nbr_fn.allocate(real_pos_PN3[k],box=box).knbr).astype(int).tolist()
+    finally:
+        builtins.print = _orig_print
+    nbrs_0 = typed_nbr_fn.allocate(real_pos_PN3[0], box=box,
+                                   knbr_override=knbr_shared)
+    per_bead = [nbrs_0] + [
+        typed_nbr_fn.update(real_pos_PN3[k], nbrs_0, box=box)
+        for k in range(1, n_bead)
+    ]
+    return jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *per_bead)
+
+
+def force_stress(energy_fn, R, box, membership, **kwargs):
+    """Physical bead forces and centroid-virial strain derivatives."""
+    n_bead = R.shape[0]
+    F, dUdV = _force_stress(lambda R, **kw: n_bead * energy_fn(R, **kw), R, box, membership, **kwargs)
+    R_uw = unwrap_across_beads(R, box)
+    dR_internal = R_uw - R_uw.mean(axis=0, keepdims=True)
+    internal_virial_axis = jnp.sum(dR_internal * F, axis=(0, 1))
+    return F, (dUdV + membership.T @ internal_virial_axis) / n_bead
 
 
 def normal_mode_transform(n_bead, kT):
@@ -333,24 +406,7 @@ def npt_langevin_pimd(
     n_per_group = jnp.asarray(n_per_group, dtype=f32)
     group_ids = jnp.asarray(group_ids)
 
-    def force_stress_fn(R, box, **kwargs):
-        """Returns (F_per_bead, dU/d_eps_per_group) from the user potential.
-
-        The centroid-virial strain derivative is evaluated as the ordinary
-        full-coordinate strain derivative plus the internal-mode virial
-        correction, so only centroid separations contribute to the cell force.
-        """
-        def U(R_, eps):
-            perturbation = 1.0 + membership @ eps
-            return n_bead * energy_fn(R_, box=box, perturbation=perturbation,
-                                      **kwargs)
-        eps0 = jnp.zeros(G, dtype=R.dtype)
-        _, grads = jax.value_and_grad(U, argnums=(0, 1))(R, eps0)
-        F = -grads[0]
-        R_uw = unwrap_across_beads(R, box)
-        dR_internal = R_uw - R_uw.mean(axis=0, keepdims=True)
-        internal_virial_axis = jnp.sum(dR_internal * F, axis=(0, 1))
-        return F, (grads[1] + membership.T @ internal_virial_axis) / n_bead
+    force_stress_fn = partial(force_stress, energy_fn, membership=membership)
 
     def _box_and_vol(R_b, ref_box):
         scales_g = jnp.exp(R_b)

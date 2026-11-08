@@ -16,7 +16,7 @@ from ase import Atoms
 from jax.sharding import PartitionSpec as PSpec
 
 from . import _print as print
-from .utils import split, reorder_by_device, get_mask_by_device
+from .utils import split, reorder_by_device, get_mask_by_device, Neighbors
 
 
 _DUMP_KINDS = ('position', 'velocity', 'centroid')
@@ -262,35 +262,7 @@ def write_dump_frame(dumps, frame, step=None):
         _write_xyz_frame(path, atoms, data, np.asarray(atoms.cell.array), step=step)
 
 
-def stack_typed_nbrs_per_bead(typed_nbr_fn, real_pos_PN3, box, n_bead):
-    '''Build one stacked TypedNeighborList covering all P beads.
-
-    Allocates each bead with a shared knbr (the per-bead max), then uses
-    `update` for replicas 1..P-1 so all replicas share `allocate`'s closures
-    and the resulting pytrees can be stacked along a leading P axis.
-    '''
-    # Suppress per-bead "Neighborlist allocated" log lines; print one summary
-    # below once the shared capacity is fixed.
-    import builtins
-    _orig_print = builtins.print
-    builtins.print = lambda *a, **k: None
-    try:
-        per_bead_tmp = [typed_nbr_fn.allocate(real_pos_PN3[k], box=box)
-                        for k in range(n_bead)]
-    finally:
-        builtins.print = _orig_print
-    knbr_shared = [int(max(nb.knbr[i] for nb in per_bead_tmp))
-                   for i in range(len(per_bead_tmp[0].knbr))]
-    nbrs_0 = typed_nbr_fn.allocate(real_pos_PN3[0], box=box,
-                                   knbr_override=knbr_shared)
-    per_bead = [nbrs_0] + [
-        typed_nbr_fn.update(real_pos_PN3[k], nbrs_0, box=box)
-        for k in range(1, n_bead)
-    ]
-    return jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *per_bead)
-
-
-def get_type_mask_fns(type_count):
+def get_type_mask_fns(type_count, K=None):
     '''
         Returned type_mask_fns filter nbrs.idx by atom type.
         Padded ghost atoms are excluded.
@@ -298,15 +270,15 @@ def get_type_mask_fns(type_count):
         and can also be added as a custom_mask_function in jax_md.neighbor_list.
     '''
     type_mask_fns = []
-    K = jax.device_count()
-    full_mask = get_mask_by_device(type_count, sharded=False)
+    K = jax.device_count() if K is None else K
+    full_mask = get_mask_by_device(type_count, sharded=False, K=K)
     type_count_each = -(-np.array(type_count)//K)        # type_count for each device after padding
     type_idx_each = np.cumsum([0] + list(type_count_each)) # type_idx for each device after padding
     N_each = type_idx_each[-1] # number of atoms for each device after padding
     for i in range(len(type_count)):
         # filter neighbor atoms by type i; idx = nbrs.idx returned by jax_md
         def mask_fn(idx, i=i):
-            idx = jax.lax.with_sharding_constraint(idx, PSpec('atom'))
+            if K>1: idx = jax.lax.with_sharding_constraint(idx, PSpec('atom'))
             valid_center_atom = full_mask[:,None]
             valid_type_neighbor_atom = idx%N_each >= type_idx_each[i]
             valid_type_neighbor_atom *= idx%N_each < type_idx_each[i+1]
@@ -318,14 +290,15 @@ def get_type_mask_fns(type_count):
     return type_mask_fns
 
 
-def get_idx_mask_fn(type_count):
+def get_idx_mask_fn(type_count, K=None):
     '''
         Returned idx_mask_fn that filters out ghost atoms from nbrs.idx.
     '''
-    full_mask = get_mask_by_device(type_count, sharded=False)
+    K = jax.device_count() if K is None else K
+    full_mask = get_mask_by_device(type_count, sharded=False, K=K)
     idx_mask_out = np.arange(len(full_mask))[~full_mask]
     def idx_mask_fn(idx):
-        idx = jax.lax.with_sharding_constraint(idx, PSpec('atom'))
+        if K>1: idx = jax.lax.with_sharding_constraint(idx, PSpec('atom'))
         filter = full_mask[:,None] * jnp.isin(idx, idx_mask_out, invert=True)
         return jnp.where(filter, idx, len(full_mask))
     return idx_mask_fn
@@ -338,7 +311,7 @@ class TypedNeighborList():
     '''
     nbrs: jax_md.partition.NeighborList
     knbr: list = jax_md.dataclasses.static_field()
-    nbrs_nm: list
+    nbrs_nm: Neighbors
     reference_box: jax.Array
     did_buffer_overflow: bool = False
     @property
@@ -356,16 +329,17 @@ class typed_neighbor_list_fn():
     update: Callable = jax_md.dataclasses.static_field()
 
 
-def typed_neighbor_list(box, type_idx, type_count, rcut, buffer_ratio=1.2):
+def typed_neighbor_list(box, type_idx, type_count, rcut, buffer_ratio=1.2, K=None):
     '''
         Returns a typed neighbor list function that can be used to allocate and update neighbor lists.
         allocate_fn() and update_fn() accept real space coordinates but processes internally in fractional coordinates.
     '''
+    K = jax.device_count() if K is None else K
     type_idx = np.array(type_idx, dtype=int)
     type_count = tuple(type_count)
     reference_box = box.astype(jnp.float32) # box at creation of typed_neighbor_list_fn; pass only this box to jax_md.neighbor_list
-    type_mask_fns = get_type_mask_fns(type_count)
-    idx_mask_fn = get_idx_mask_fn(type_count)
+    type_mask_fns = get_type_mask_fns(type_count, K)
+    idx_mask_fn = get_idx_mask_fn(type_count, K)
 
     def canonicalize(coord, box=reference_box):
         # scale coord to reference_box and store in float32 fractional coordinates
@@ -375,7 +349,7 @@ def typed_neighbor_list(box, type_idx, type_count, rcut, buffer_ratio=1.2):
         # shrink by 1e-7 from the boundary to avoid numerical issues
         coord = coord * (1-5e-7)
         # sort by type, pad each type, and partition to multiple devices
-        coord = reorder_by_device(coord, type_idx)
+        coord = reorder_by_device(coord, type_idx, K)
         return coord
 
     # allocate function: non-jit-compatible
@@ -419,7 +393,7 @@ def typed_neighbor_list(box, type_idx, type_count, rcut, buffer_ratio=1.2):
                                               capacity_multiplier=total_buffer_ratio * 1.1,
                                               custom_mask_function=idx_mask_fn
                                             ).allocate(coord)
-        nbrs = nbrs.set(idx=jax.lax.with_sharding_constraint(nbrs.idx, PSpec('atom')))
+        if K>1: nbrs = nbrs.set(idx=jax.lax.with_sharding_constraint(nbrs.idx, PSpec('atom')))
         nbrs_nm, overflow = get_nm(nbrs, knbr)
         return TypedNeighborList(nbrs=nbrs,
                                  knbr=knbr,
@@ -443,26 +417,25 @@ def typed_neighbor_list(box, type_idx, type_count, rcut, buffer_ratio=1.2):
         '''
 
         # ensure idx is sharded by device
-        K = jax.device_count()
-        nbr_idx = jax.lax.with_sharding_constraint(nbrs.idx, PSpec('atom'))
-        # take knbr[i] smallest indices for type i
-        nbrs_idx = [-jax.lax.top_k(-fn(nbr_idx), k)[0]
-                    for fn,k in zip(type_mask_fns, knbr)]
+        nbr_idx = jax.lax.with_sharding_constraint(nbrs.idx, PSpec('atom')) if K>1 else nbrs.idx
         type_count_each = -(-np.array(type_count)//K)        # type_count for each device after padding
         type_idx_each = np.cumsum([0] + list(type_count_each)) # type_idx for each device after padding
-        # convert idx to each type pair; this is a bit tricky
-        nbrs_nm = [mlist for mlist in
-                   zip(*[split(jnp.where(nbrs < type_idx_each[-1]*K,
-                                         nbrs - type_idx_each[i] - (nbrs//type_idx_each[-1]) * (type_idx_each[-1] - type_count_each[i]),
-                                         type_idx_each[-1]*K
-                                    ), type_count_each, K=K)
-                        for i, nbrs in enumerate(nbrs_idx)
-                        ])]
+        N = type_idx_each[-1]*K
+        # Sort once by type, then shard index; ghosts remain at N.
+        keys_Nm = [jnp.where(n < N, n-off-(n//type_idx_each[-1])*(type_idx_each[-1]-count)+K*off, N)
+                   for n,off,count in zip((fn(nbr_idx) for fn in type_mask_fns),type_idx_each,type_count_each)]
+        ordered_Nm = jax.lax.sort(jnp.stack(keys_Nm).min(0), dimension=-1, is_stable=False)
+        nbrs_idx = []
+        for off,count,k in zip(type_idx_each,type_count_each,knbr):
+            idx_Nk = jnp.take_along_axis(ordered_Nm, (ordered_Nm < K*off).sum(-1,keepdims=True)+jnp.arange(k),
+                                       axis=-1, mode='fill', fill_value=N)-K*off
+            nbrs_idx.append(jnp.where(idx_Nk < K*count, idx_Nk, N))
+        nbrs_nm = list(zip(*[split(n, type_count_each, K=K) for n in nbrs_idx]))
         overflow = nbrs.did_buffer_overflow | jnp.array([
                                     (idx.max(axis=1)<type_idx_each[-1]*K).any()
                                     for idx in nbrs_idx
                                     ]).any()
         nbrs_nm = [[n[:,:-1] for n in nbrs_m] for nbrs_m in nbrs_nm]
-        return nbrs_nm, overflow
+        return Neighbors(nbrs_nm), overflow
 
     return typed_neighbor_list_fn(allocate=allocate_fn, update=update_fn)

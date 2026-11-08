@@ -179,3 +179,12 @@ debug_issue*/
 tests/
 *.pkl
 test*
+
+# Local experiments, data and editor files
+/outputs/
+/datasets/
+/*_20??????*/
+/AGENTS.md
+.vscode/
+.idea/
+.DS_Store

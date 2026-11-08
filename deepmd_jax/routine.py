@@ -5,6 +5,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax_md import quantity, util, simulate
+from functools import partial
+
+def force_stress(energy_fn, position, box, membership, **kwargs):
+    """Cartesian forces and strain derivatives for the coupled axes."""
+    def U(position, eps):
+        return energy_fn(position, box=box, perturbation=1.0 + membership @ eps, **kwargs)
+    grad = jax.grad(U, argnums=(0, 1))(
+        position, jnp.zeros(membership.shape[1], dtype=position.dtype))
+    return -grad[0], grad[1]
 
 def nvt_nose_hoover_invariant(energy_fn,
                     state: jax_md.simulate.NVTNoseHooverState,
@@ -262,15 +271,7 @@ def npt_nose_hoover(
     thermostat_kwargs = simulate.default_nhc_kwargs(100 * dt, thermostat_kwargs)
     thermostat = simulate.nose_hoover_chain(dt, **thermostat_kwargs)
 
-    def force_stress_fn(position, box, **kwargs):
-        def U(position, eps):
-            # eps is (G,); perturbation[a] = 1 + membership[a,:] . eps.
-            # Fixed axes have membership[a,:]=0, so perturbation stays 1.
-            perturbation = 1.0 + membership @ eps
-            return energy_fn(position, box=box, perturbation=perturbation, **kwargs)
-        eps0 = jnp.zeros(G, dtype=position.dtype)
-        E, grad = jax.value_and_grad(U, argnums=(0, 1))(position, eps0)
-        return E, -grad[0], grad[1]  # grad[1]: (G,), per-group dU/deps
+    force_stress_fn = partial(force_stress, energy_fn, membership=membership)
 
     def _per_axis_rate(V_b, N_f):
         """Per-axis momentum rescale rate: V_b[g(a)] + tr(V_b)/N_f.
@@ -340,7 +341,7 @@ def npt_nose_hoover(
         if jnp.isscalar(box) or box.ndim == 0:
             box = jnp.eye(R.shape[-1]) * box
 
-        _, F, dUdV = force_stress_fn(R, box, **{k: v for k, v in kwargs.items() if k != 'kT'})
+        F, dUdV = force_stress_fn(R, box, **{k: v for k, v in kwargs.items() if k != 'kT'})
 
         state = CachedNPTNoseHooverState(
             position=R,
@@ -385,7 +386,7 @@ def npt_nose_hoover(
         box, vol = _box_and_vol(state)
         R = exp_iL1(box, R, P / M, P_b / M_b)
 
-        _, F, dUdV = force_stress_fn(R, box, **kwargs)
+        F, dUdV = force_stress_fn(R, box, **kwargs)
 
         P = exp_iL2(P, F, P_b / M_b, N_f)
         G_e = box_force(vol, dUdV, P, M, _pressure, N_f)
