@@ -12,12 +12,6 @@ from typing import Union, List
 import tempfile
 import os
 
-def _get_static_args(type_idx, lattice_args):
-    return nn.FrozenDict({'type_idx': tuple(type_idx),
-                          'lattice': lattice_args,
-                          'use_neighborlist': lattice_args['use_neighborlist'],
-                          'max_nbrs': lattice_args['max_nbrs']})
-
 def train(
     model_type: str = None,
     rcut: float = None,
@@ -67,6 +61,7 @@ def train(
     use_neighbor_list_when_possible: bool = True,
     init_model_path: str = None,
     fitting_only: bool = False,
+    adjust_energy_bias: bool = False,
 ):
     '''
         Entry point for training deepmd-jax models.
@@ -107,7 +102,7 @@ def train(
             lr_limit: learning rate at end of training.
             beta2: adam optimizer parameter.
             decay_steps: learning rate exponentially decays every decay_steps.
-            getstat_bs: batch size for computing model statistics at initialization.
+            getstat_bs: batch size for initial model statistics and chunk size for optional energy-bias correction.
             label_bs: training batch size in number of atoms.
             print_loss_smoothing: smoothing factor for loss printing.
             compress_Ngrids: Number of intervals used in compression.
@@ -118,6 +113,7 @@ def train(
             use_neighbor_list_when_possible: use a simple training neighborlist when the lattice candidate count is one.
             init_model_path: initialize from a saved model, retaining its architecture, type mapping, statistics, and biases; architecture arguments are ignored. Starts a new optimizer.
             fitting_only: train only fitting networks; requires init_model_path. Otherwise all network parameters are trained.
+            adjust_energy_bias: refit per-type biases to mean training energy residuals for a loaded energy/dplr model; ignored otherwise. Defaults to False.
         --- Input arguments specific for hybrid ab initio and empirical models:
             hybrid: whether to train hybrid ab initio and empirical models.
             obs_train_data_path: paths to training data with trajectories with observable values.
@@ -369,6 +365,8 @@ def train(
         model = DPModel(dict(params, is_compressed=False, hybrid=hybrid, atomic_data_prefix=atomic_data_prefix))
         variables = {'params': variables['params']}
         print('# Training %s.' % ('fitting networks only' if fitting_only else 'all network parameters'))
+        if adjust_energy_bias and not params['atomic']:
+            model = _adjust_energy_bias(model, variables, train_data, getstat_bs)
     print('# Model params:', {k:v for k,v in model.params.items() if k != 'dplr_wannier_model_and_variables'})
     print('# Model initialized with parameter count %d.' %
            sum(i.size for i in jax.tree_util.tree_flatten(variables)[0]))
@@ -834,6 +832,30 @@ def evaluate(
             result['predicted_atomic'] for result in test_results], axis=0)
     }
     
+def _get_static_args(type_idx, lattice_args):
+    return nn.FrozenDict({'type_idx': tuple(type_idx),
+                          'lattice': lattice_args,
+                          'use_neighborlist': lattice_args['use_neighborlist'],
+                          'max_nbrs': lattice_args['max_nbrs']})
+
+def _adjust_energy_bias(model, variables, data, bs):
+    @partial(jax.jit, static_argnums=3)
+    def predict_energy(variables, coord, box, static_args):
+        return jax.lax.map(lambda x: model.energy(variables, *x, static_args), (coord, box))
+    energy_mean = []
+    for leaf in data.get_leaves():
+        static_args = _get_static_args(leaf.type_idx, leaf.lattice_args)
+        residual = 0.
+        for i in range(0, leaf.nframes, bs):
+            pred = np.asarray(predict_energy(variables, leaf.data['coord'][i:i+bs],
+                                            leaf.data['box'][i:i+bs], static_args))
+            residual += np.subtract(leaf.data['energy'][i:i+bs], pred, dtype=np.float64).sum()
+        energy_mean.append(residual / leaf.nframes)
+    delta = data.fit_energy(energy_mean, model.params['valid_types']) / model.params['out_norm']
+    model = DPModel(dict(model.params, Ebias=np.asarray(model.params['Ebias']) + delta))
+    print('# Energy bias correction:', delta)
+    return model
+
 def process_long_range_subset(subset, dplr_q_atoms, dplr_q_wc, dplr_beta, dplr_resolution,
                               wc_model, wc_variables, keep_long_range=False,
                               use_neighbor_list_when_possible=True):

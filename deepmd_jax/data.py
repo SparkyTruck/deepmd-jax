@@ -197,11 +197,11 @@ class DatasetLeaf:
         self.lattice_args.update({'use_neighborlist': use_neighborlist,
                                   'max_nbrs': max_nbrs})
 
-    def fit_energy(self):
-        energy_stats = self._get_energy_stats()
-        type_count, energy_mean = [np.array(x) for x in zip(*energy_stats)]
-        type_count = type_count[:, self.valid_types]
-        return np.linalg.lstsq(type_count, energy_mean, rcond=1e-3)[0].astype(np.float32)
+    def fit_energy(self, energy_mean=None, valid_types=None):
+        '''Fit per-type biases to energy means in get_leaves() order.'''
+        type_count, label_mean = [np.array(x) for x in zip(*self._get_energy_stats())]
+        type_count = type_count[:, self.valid_types if valid_types is None else valid_types]
+        return np.linalg.lstsq(type_count, label_mean if energy_mean is None else energy_mean, rcond=1e-3)[0].astype(np.float32)
 
     def _get_atomic_stats(self, atomic_sel):
         label = self.data[next(label for label in self.data if 'atomic' in label)]
@@ -310,11 +310,7 @@ class DatasetGroup:
         for subset in self.subsets:
             subset.compute_lattice_candidate(rcut, use_neighbor_list_when_possible, mp)
 
-    def fit_energy(self):
-        energy_stats = self._get_energy_stats()
-        type_count, energy_mean = [np.array(x) for x in zip(*energy_stats)]
-        type_count = type_count[:, self.valid_types]
-        return np.linalg.lstsq(type_count, energy_mean, rcond=1e-3)[0].astype(np.float32)
+    fit_energy = DatasetLeaf.fit_energy
 
     def _get_energy_stats(self):
         return sum([subset._get_energy_stats() for subset in self.subsets], [])

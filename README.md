@@ -103,6 +103,7 @@ sim = Simulation(
 train(
     init_model_path='pretrained_model.pkl',
     fitting_only=True,  # omit to train all network parameters
+    adjust_energy_bias=True,  # constant energy shift adaptation, default False
     # ...
 )
 ```
