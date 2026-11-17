@@ -15,7 +15,7 @@ from .utils import shift, get_relative_coord, get_neighbor_list, get_max_nbrs, n
 def _get_stats_batch(coord, box, type_idx, type_count, rcut, lattice_args):
     def one_frame(coord, box):
         nbrs_nm = get_neighbor_list(coord, box, type_idx, type_count, rcut,
-                                    lattice_args['max_nbrs'], lattice_args['ortho']) \
+                                    lattice_args['max_nbrs']) \
                    if lattice_args['use_neighborlist'] else None
         coord = coord[np.argsort(type_idx, kind='stable')]
         r_nm = get_relative_coord(coord, box, type_count, lattice_args, nbrs_nm, K=1)[1]
@@ -125,6 +125,8 @@ class DatasetLeaf:
                 self.data[l] = self.data[l].reshape(self.data[l].shape[0], -1, 3)
             if l == 'energy':
                 self.data[l] = self.data[l].reshape(-1)
+            if l == 'virial':
+                self.data[l] = self.data[l].reshape(self.nframes, 3, 3)
             if 'atomic' in l:
                 try:
                     self.data[l] = self.data[l].reshape(self.data[l].shape[0], self.nlabels) if params.get('atomic_scalar', False) else self.data[l].reshape(self.data[l].shape[0], self.nlabels, -1)
@@ -186,7 +188,7 @@ class DatasetLeaf:
             type_idx, type_count = tuple(self.type_idx), tuple(self.type_count)
             tic = time()
             max_nbrs = get_max_nbrs(self.data['coord'], self.data['box'], type_idx,
-                                  type_count, rcut, self.lattice_args['ortho'])
+                                  type_count, rcut)
             max_nbrs = tuple(map(int, np.array(max_nbrs)))
             print('# Neighborlist max neighbors per type:', max_nbrs,
                   'Time: %.2f s' % (time() - tic))
@@ -349,6 +351,9 @@ class ExtXYZDataset(DatasetGroup):
                         entry['force'] = np.asarray(atoms.get_forces(), dtype=np.float32)
                     elif l == 'energy':
                         entry['energy'] = np.asarray(atoms.get_potential_energy(), dtype=np.float32)
+                    elif l == 'virial':
+                        entry[l] = np.asarray(atoms.info[l] if l in atoms.info else
+                                              -atoms.get_stress(voigt=False)*atoms.get_volume(), dtype=np.float32)
                     else:
                         if l in atoms.arrays:
                             entry[l] = np.asarray(atoms.arrays[l], dtype=np.float32)
@@ -391,7 +396,7 @@ class ExtXYZDataset(DatasetGroup):
               ''.join(['\n# \t\'%s\'' % abspath(p) for p in paths]))
 
 
-def compute_lattice_candidate(boxes, rcut, print_info=True, disable_ortho=False):
+def compute_lattice_candidate(boxes, rcut, print_info=True):
     N = 2  # This algorithm is heuristic and subject to change. Increase N in case of missing neighbors.
     ortho = not vmap(lambda box: box - jnp.diag(jnp.diag(box)))(boxes).any()
     recp_norm = jnp.linalg.norm((jnp.linalg.inv(boxes)), axis=-2)
@@ -408,4 +413,4 @@ def compute_lattice_candidate(boxes, rcut, print_info=True, disable_ortho=False)
         print('# Lattice vectors for neighbor images: Max %d out of %d candidates.' % (lattice_max, len(lattice_cand)))
     return {'lattice_cand': tuple(map(tuple, lattice_cand)),
             'lattice_max': lattice_max,
-            'ortho': ortho if not disable_ortho else False}
+            'ortho': ortho}

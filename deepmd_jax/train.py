@@ -13,6 +13,7 @@ import tempfile
 import os
 
 def train(
+    *,
     model_type: str = None,
     rcut: float = None,
     train_data_path: Union[str, List[str]] = None,
@@ -35,6 +36,8 @@ def train(
     l_pref_e: float = 1,
     s_pref_f: float = 1000,
     l_pref_f: float = 1,
+    s_pref_v: float = 0,
+    l_pref_v: float = 0,
     dplr_wannier_model_path: str = None,
     dplr_q_atoms: List[float] = None,
     dplr_q_wc: List[float] = None,
@@ -94,6 +97,9 @@ def train(
             l_pref_e: limit prefactor for energy loss.
             s_pref_f: starting prefactor for force loss.
             l_pref_f: limit prefactor for force loss.
+            s_pref_v: starting per-atom virial-loss prefactor; set nonzero for virial training, recommended same as s_pref_e.
+            l_pref_v: limit virial-loss prefactor; recommended same as l_pref_e. Both default to zero (disabled).
+                Energy models only; requires configurational virial labels in eV (virial.npy or extended XYZ).
             dplr_wannier_model_path: path to the Deep Wannier model, only used in 'dplr'.
             dplr_q_atoms: charge of atomic cores for each atom type, only used in 'dplr'.
             dplr_q_wc: charge of wannier center/centroid for each type in atomic_sel of the wannier model, only used in 'dplr'.
@@ -108,7 +114,7 @@ def train(
             compress_Ngrids: Number of intervals used in compression.
             compress_r_min: A safe lower bound for interatomic distance in the compressed model.
             loss: loss function type, 'l1-mixed' or 'l2'.
-                    'l1-mixed': MAE over configs/atoms, but RMS within each force/atomic vector; more robust to data outliers.
+                    'l1-mixed': MAE over configs/atoms, but RMS within each force/atomic vector or virial tensor; more robust to data outliers.
                     'l2': MSE over all entries. This was the old default.
             use_neighbor_list_when_possible: use a simple training neighborlist when the lattice candidate count is one.
             init_model_path: initialize from a saved model, retaining its architecture, type mapping, statistics, and biases; architecture arguments are ignored. Starts a new optimizer.
@@ -139,6 +145,7 @@ def train(
         raise ValueError('Provide train_data_path, and model_type and rcut unless init_model_path is set.')
     if fitting_only and init_model_path is None:
         raise ValueError('fitting_only requires init_model_path.')
+    use_virial = model_type == 'energy' and (s_pref_v != 0 or l_pref_v != 0)
 
     if init_model_path is None:
         # width check
@@ -172,7 +179,7 @@ def train(
     if 'atomic' in model_type and atomic_data_prefix is None:
         atomic_data_prefix = params.get('atomic_data_prefix') or {'atomic':'atomic_dipole', 'atomic_t2':'atomic_polarizability', 'atomic_scalar':'atomic_energy'}[model_type]
     if model_type in ('energy', 'dplr'):
-        labels = ['coord', 'box', 'force', 'energy']
+        labels = ['coord', 'box', 'force', 'energy'] + (['virial'] if use_virial else [])
     elif 'atomic' in model_type:
         labels = ['coord', 'box', atomic_data_prefix]
         print(f'# Using {atomic_data_prefix}.npy as dataset labels.')
@@ -200,8 +207,7 @@ def train(
         if model_type != 'energy':
             raise ValueError('For hybrid models model_type has to be energy')
         # Define file names a.k.a. "labels"
-        labels_obs = labels + ['observable']
-        labels_obs = [item for item in labels_obs if item != 'force']
+        labels_obs = [l for l in labels if l not in ('force', 'virial')] + ['observable']
         # Validate and normalize obs_train_data_path
         if obs_train_data_path is None:
             raise ValueError('Must provide obs_train_data_path for hybrid models.')
@@ -398,7 +404,8 @@ def train(
     print('# Optimizer initialized with initial lr = %.1e. Starting training...' % lr)
 
     if 'atomic' not in model_type:
-        state = {'loss_avg': 0., 'le_avg': 0., 'lf_avg': 0., 'iteration': 0}
+        quantities = 'efv' if use_virial else 'ef'
+        state = {'loss_avg': 0., 'iteration': 0, **{'l%s_avg'%q: 0. for q in quantities}}
     else:
         state = {'loss_avg': 0., 'iteration': 0}
     if hybrid:
@@ -409,19 +416,14 @@ def train(
     def train_step(batch, variables, opt_state, state, static_args):
         r = lr_scheduler(state['iteration']) / lr
         if 'atomic' not in model_type:
-            pref = {'e': s_pref_e*r + l_pref_e*(1-r),
-                    'f': s_pref_f*r + l_pref_f*(1-r)}
-            (loss_total, (loss_e, loss_f)), grads = loss_and_grad_fn(variables,
-                                                                    batch,
-                                                                    pref,
-                                                                    static_args)
-            for key, value in zip(['loss_avg', 'le_avg', 'lf_avg'],
-                                  [loss_total, loss_e, loss_f]):
+            pref = {q: s*r + l*(1-r) for q,s,l in zip(quantities,
+                    (s_pref_e,s_pref_f,s_pref_v), (l_pref_e,l_pref_f,l_pref_v))}
+            (loss_total, losses), grads = loss_and_grad_fn(variables, batch, pref, static_args)
+            for key, value in zip(['loss_avg'] + ['l%s_avg'%q for q in quantities],
+                                  [loss_total, *losses]):
                 state[key] = state[key] * (1-1/print_loss_smoothing) + value
         else:
-            loss_total, grads = loss_and_grad_fn(variables,
-                                                 batch,
-                                                 static_args)
+            loss_total, grads = loss_and_grad_fn(variables, batch, static_args)
             state['loss_avg'] = state['loss_avg'] * (1-1/print_loss_smoothing) + loss_total
         updates, opt_state = optimizer.update(grads, opt_state, variables)
         variables = optax.apply_updates(variables, updates)
@@ -452,17 +454,11 @@ def train(
     @partial(jax.jit, static_argnames=('static_args',))
     def val_step(batch, variables, static_args):
         if 'atomic' not in model_type:
-            pref = {'e': 1, 'f': 1}
-            _, (loss_e, loss_f) = loss_fn(variables,
-                                          batch,
-                                          pref,
-                                          static_args)
-            return loss_e, loss_f
+            pref = dict.fromkeys(quantities, 1)
+            _, losses = loss_fn(variables, batch, pref, static_args)
+            return losses
         else:
-            loss_total = loss_fn(variables,
-                                 batch,
-                                 static_args)
-            return loss_total
+            return loss_fn(variables, batch, static_args)
         
     # configure batch size
     if batch_size is None:
@@ -494,10 +490,9 @@ def train(
         L_train = state["loss_avg"] / beta_smoothing
         line += f' L {L_train if loss == "l1-mixed" else L_train ** 0.5:7.5f}'
         if 'atomic' not in model_type:
-            LE_train = state["le_avg"] / beta_smoothing
-            LF_train = state["lf_avg"] / beta_smoothing
-            line += f' LE {LE_train if loss == "l1-mixed" else LE_train ** 0.5:7.5f}'
-            line += f' LF {LF_train if loss == "l1-mixed" else LF_train ** 0.5:7.5f}'
+            for q in quantities:
+                value = state['l%s_avg'%q] / beta_smoothing
+                line += f' L{q.upper()} {value if loss == "l1-mixed" else value ** 0.5:7.5f}'
         if hybrid:
             for obs_position in range(len(obs_train_data_path)):
                 line += f' LOBS{obs_position} {float(state_obs[obs_position]["lobs_avg"]):7.5f}'
@@ -507,10 +502,8 @@ def train(
                     line += f' OBS_{obs_position}_{obs_item} {float(state_obs[obs_position]["obs_mean"][obs_item]):7.5f}'
         if use_val_data:
             if 'atomic' not in model_type:
-                LEval = np.array([l[0] for l in loss_val]).mean()
-                LFval = np.array([l[1] for l in loss_val]).mean()
-                line += f' LEval {LEval if loss == "l1-mixed" else LEval ** 0.5:7.5f}'
-                line += f' LFval {LFval if loss == "l1-mixed" else LFval ** 0.5:7.5f}'
+                for q,value in zip(quantities, np.array(loss_val).mean(0)):
+                    line += f' L{q.upper()}val {value if loss == "l1-mixed" else value ** 0.5:7.5f}'
             else:
                 Lval = np.array(loss_val).mean()
                 line += f' Lval {Lval if loss == "l1-mixed" else Lval ** 0.5:7.5f}'
@@ -870,10 +863,8 @@ def process_long_range_subset(subset, dplr_q_atoms, dplr_q_wc, dplr_beta, dplr_r
     use_neighborlist = bool(use_neighbor_list_when_possible and
                             len(lattice_args['lattice_cand']) == 1)
     type_count = tuple(np.bincount(type_idx, minlength=wc_model.params['ntypes']))
-    max_nbrs = tuple(map(int, np.asarray(jax.jit(lambda coord, box:
-        get_max_nbrs(coord, box, tuple(type_idx), type_count,
-                     wc_model.params['rcut'], lattice_args['ortho']))(
-                         data['coord'], data['box'])))) if use_neighborlist else None
+    max_nbrs = tuple(map(int, np.asarray(get_max_nbrs(data['coord'], data['box'],
+        tuple(type_idx), type_count, wc_model.params['rcut'])))) if use_neighborlist else None
     if max_nbrs is not None and not neighborlist_is_efficient(
             max_nbrs, len(type_idx), wc_model.params.get('use_mp', False)):
         use_neighborlist, max_nbrs = False, None

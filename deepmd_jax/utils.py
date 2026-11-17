@@ -21,14 +21,10 @@ def norm_ortho_box(coord, box):
     shifted_coord = (coord - box/2) % box - box/2
     return jnp.linalg.norm(shifted_coord, axis=-1)
 
-def shift(coord, box, ortho=False): # shift coordinates to the parallelepiped around the origin
-    if ortho:
-        box = jnp.diag(box)
-        return (coord - box/2) % box - box/2
-    else:
-        fractional_coord = coord @ jnp.linalg.inv(box)
-        fractional_coord = (fractional_coord - 0.5) % 1 - 0.5
-        return fractional_coord @ box
+def shift(coord, box): # shift coordinates to the parallelepiped around the origin
+    recp_33 = jnp.cross(jnp.roll(box,-1,axis=0), jnp.roll(box,-2,axis=0))
+    image = jnp.floor((coord[...,None,:]*recp_33).sum(-1)/(box[0]*recp_33[0]).sum() + .5)
+    return coord - (image[..., :,None]*box).sum(-2)
 
 def sr(r, rcut): # 1/r with smooth cutoff at rcut
     t = r / rcut
@@ -104,7 +100,7 @@ def _relative_coord(coord_N3, box_33, type_count, lattice_args, nbrs_nm, K):
                 if nbrs_nm is None:
                     lattice_cand = jnp.array(lattice_args['lattice_cand'])
                     X, Y = len(lattice_cand), lattice_args['lattice_max']
-                    x_N3M = shift(coord_n3[j] - coord_n3[i][:,None], box_33, lattice_args['ortho']).transpose(0,2,1)
+                    x_N3M = shift(coord_n3[j] - coord_n3[i][:,None], box_33).transpose(0,2,1)
                     if X > 1:
                         x_N3MX = x_N3M[...,None] - (lattice_cand @ box_33).T[:,None]
                         if X == Y:
@@ -115,9 +111,8 @@ def _relative_coord(coord_N3, box_33, type_count, lattice_args, nbrs_nm, K):
                             x_N3M = jnp.take_along_axis(x_N3MX, idx_NMY[:,None], axis=-1).reshape(N,3,-1)
                     r_NM = jnp.linalg.norm(jnp.where(jnp.abs(x_N3M) > 1e-15, x_N3M, 1e-15), axis=1)
                 else:
-                    ortho = True if lattice_args is None else lattice_args['ortho']
                     center_n3 = coord_n3[i] if K == 1 else lax.dynamic_slice_in_dim(coord_n3[i],lax.axis_index('atom')*N,N)
-                    x_N3M = shift(gather_neighbors(coord_n3[j], nbrs_nm[i][j],groups=max(1,32//K)) - center_n3[:,None], box_33, ortho).transpose(0,2,1)
+                    x_N3M = shift(gather_neighbors(coord_n3[j], nbrs_nm[i][j],groups=max(1,32//K)) - center_n3[:,None], box_33).transpose(0,2,1)
                     r_NM = jnp.linalg.norm(jnp.where(jnp.abs(x_N3M) > 1e-15, x_N3M, 1e-15), axis=1) * (nbrs_nm[i][j] < len(coord_n3[j]))
                     x_N3M = x_N3M * (nbrs_nm[i][j] < len(coord_n3[j]))[:,None]
             x.append(x_N3M)
@@ -540,14 +535,14 @@ def reorder_by_device(coord, type_idx, K=None):
     return jax.lax.with_sharding_constraint(coord, PSpec())
 
 
-def _neighbor_mask(coord, box, type_idx, rcut, ortho):
+def _neighbor_mask(coord, box, type_idx, rcut):
     coord = reorder_by_device(coord, type_idx, K=1)
-    x_NM3 = shift(coord[None] - coord[:,None], box, ortho)
+    x_NM3 = shift(coord[None] - coord[:,None], box)
     return ((x_NM3**2).sum(-1) < rcut**2) & ~jnp.eye(len(coord), dtype=bool)
 
 
-def get_neighbor_list(coord, box, type_idx, type_count, rcut, max_nbrs, ortho):
-    mask_NM = _neighbor_mask(coord, box, type_idx, rcut, ortho)
+def get_neighbor_list(coord, box, type_idx, type_count, rcut, max_nbrs):
+    mask_NM = _neighbor_mask(coord, box, type_idx, rcut)
     type_split = np.cumsum((0,) + tuple(type_count))
     nbrs_mn = []
     for j, max_nbr in enumerate(max_nbrs):
@@ -562,12 +557,12 @@ def get_neighbor_list(coord, box, type_idx, type_count, rcut, max_nbrs, ortho):
     return [list(nbrs_m) for nbrs_m in zip(*nbrs_mn)]
 
 
-@partial(jax.jit, static_argnums=(2,3,4,5))
-def get_max_nbrs(coord, box, type_idx, type_count, rcut, ortho):
+@partial(jax.jit, static_argnums=(2,3,4))
+def get_max_nbrs(coord, box, type_idx, type_count, rcut):
     coord, box = jnp.asarray(coord), jnp.asarray(box)
     type_split = np.cumsum((0,) + tuple(type_count))
     def body(i, max_nbrs):
-        mask_NM = _neighbor_mask(coord[i], box[i], type_idx, rcut, ortho)
+        mask_NM = _neighbor_mask(coord[i], box[i], type_idx, rcut)
         n = jnp.array([mask_NM[:,type_split[j]:type_split[j+1]].sum(1).max()
                        for j in range(len(type_count))])
         return jnp.maximum(max_nbrs, n)

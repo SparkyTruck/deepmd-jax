@@ -1,11 +1,10 @@
 """ASE Calculator interface to deepmd-jax models.
 
-Split out of md.py. Importing this module pulls in ASE and jax_md; keep it out
+Split out of md.py. Importing this module pulls in ASE; keep it out
 of the training path.
 """
 import jax
 import jax.numpy as jnp
-import jax_md
 import numpy as np
 import flax.linen as nn
 from jax.sharding import PartitionSpec as PSpec
@@ -24,7 +23,7 @@ class DPJaxCalculator(Calculator):
             dtype=jnp.float32,
             **kwargs):
 
-        self.atoms = None
+        super().__init__(**kwargs)
         self.use_cache = False
         self._dtype = dtype
 
@@ -51,54 +50,17 @@ class DPJaxCalculator(Calculator):
         if model_and_variables is None:
             model_and_variables = (self._model, self._variables)
         model, variables = model_and_variables
+        if model.params['type'] == 'dplr':
+            raise NotImplementedError("DPLR model not implemented in the ASE calculator yet.")
 
-        def energy_fn(coord, box, static_args, nbrs_nm=None, perturbation=None, **kwargs):
-            '''
-                You can customize the energy function here, i.e. if you want to add perturbations.
-            '''
-            # perturbation = 1, required by jax-md stress calculation
-            if perturbation is not None:
-                coord = coord @ perturbation
-                box = box @ perturbation
+        def e_and_f_and_s(coords, box, static_args):
             # Ensure coord and box is replicated on all devices
             if len(jax.devices()) > 1:
-                coord = jax.lax.with_sharding_constraint(coord, PSpec())
+                coords = jax.lax.with_sharding_constraint(coords, PSpec())
                 box = jax.lax.with_sharding_constraint(box, PSpec())
-
-            # Energy calculation
-            E = model.apply(variables,
-                            coord,
-                            box,
-                            static_args,
-                            nbrs_nm)[0]
-            if model.params['type'] == 'dplr':
-                raise NotImplementedError("DPLR model not implemented in the ASE calculator yet.")
-            return E
-
-        def stress_fn(coord, box, static_args, **kwargs):
-            return jax_md.quantity.stress(
-                        energy_fn,
-                        coord,
-                        box,
-                        static_args=static_args,
-                        velocity=None,
-                        nbrs_nm=None,
-                    )
-
-        def e_and_f_and_s(coords, box, static_args, **kwargs):
-            e, grad = jax.value_and_grad(energy_fn)(coords, box, static_args, **kwargs)
-            stress = stress_fn(coords, box, static_args, **kwargs)
-            stress_voigt = jnp.array([
-                stress[0, 0],
-                stress[1, 1],
-                stress[2, 2],
-                stress[1, 2],
-                stress[0, 2],
-                stress[0, 1],
-                ], dtype=self._dtype)
-            # Note the minus sign in the stress below, to match ASE's convention
-            # Also, the off-diagonal components have not been tested
-            return e, -grad, -stress_voigt
+            e, f, v_33 = model.energy_force_virial(variables, coords, box, static_args)
+            stress = -v_33.reshape(9)[jnp.array([0,4,8,5,2,1])] / jnp.abs(jnp.linalg.det(box))
+            return e, f, stress.astype(self._dtype)
 
         return jax.jit(e_and_f_and_s, static_argnames=('static_args',))
 
@@ -108,8 +70,7 @@ class DPJaxCalculator(Calculator):
             Returns a FrozenDict of the complete set of static arguments for jit compilation.
         '''
         box = self._current_box
-        # it is important to disable_ortho to compute the stress tensor correctly, even for orthogonal boxes
-        lattice_args = compute_lattice_candidate(box[None], self._model.params['rcut'], print_info=False, disable_ortho=True)
+        lattice_args = compute_lattice_candidate(box[None], self._model.params['rcut'], print_info=False)
         static_args = nn.FrozenDict({'type_idx':tuple(self._type_idx), 'lattice':lattice_args, 'use_neighbor_list':False})
         return static_args
 

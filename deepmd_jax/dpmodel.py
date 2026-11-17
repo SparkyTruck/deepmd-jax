@@ -38,8 +38,7 @@ class DPModel(nn.Module):
             nbrs_nm = get_neighbor_list(lax.stop_gradient(coord_N3),
                                         lax.stop_gradient(box_33),
                                         type_idx, type_count, self.params['rcut'],
-                                        static_args['max_nbrs'],
-                                        static_args['lattice']['ortho'])
+                                        static_args['max_nbrs'])
         # prepare input parameters
         coord_N3, type_count, mask, compress, K, nsel, nbrs_nm, order_nm = self.get_input(coord_N3, static_args, nbrs_nm)
         A = self.params['axis']
@@ -116,6 +115,11 @@ class DPModel(nn.Module):
     def energy_and_force(self, variables, coord_N3, box_33, static_args, nbrs_nm=None):
         (pred, _), g = value_and_grad(self.apply, argnums=1, has_aux=True)(variables, coord_N3, box_33, static_args, nbrs_nm)
         return pred, -g
+
+    def energy_force_virial(self, variables, coord_N3, box_33, static_args, nbrs_nm=None):
+        '''Configurational virial in eV; row-vector cell, stress = -virial / volume.'''
+        e, (g_N3, g_33) = value_and_grad(self.energy, argnums=(1,2))(variables, coord_N3, box_33, static_args, nbrs_nm)
+        return e, -g_N3, -g_N3.T @ coord_N3 - g_33.T @ box_33
     
     def wc_predict(self, variables, coord_N3, box_33, static_args, nbrs_nm=None):
         wc_relative = self.apply(variables, coord_N3, box_33, static_args, nbrs_nm)[0]
@@ -124,18 +128,21 @@ class DPModel(nn.Module):
     
     def get_loss_fn(self, order='l2'):
         if self.params['atomic'] is False:
-            vmap_energy_and_force = vmap(self.energy_and_force, (None, 0, 0, None))
             def loss_ef(variables, batch_data, pref, static_args):
-                e, f = vmap_energy_and_force(variables, batch_data['coord'], batch_data['box'], static_args)
+                predict = self.energy_force_virial if 'v' in pref else self.energy_and_force
+                e, f, *v = vmap(predict, (None, 0, 0, None))(variables, batch_data['coord'], batch_data['box'], static_args)
                 if order == 'l2':
                     le = ((batch_data['energy'] - e)**2).mean() / (f.shape[1])**2
                     lf = ((batch_data['force'] - f)**2).mean()
-                    return pref['e']*le + pref['f']*lf, (le, lf)
                 elif order == 'l1-mixed':
                     le = jnp.abs(batch_data['energy'] - e).mean() / f.shape[1]
                     sq = ((batch_data['force'] - f)**2).mean(-1)
                     lf = jnp.where(sq > 0, jnp.sqrt(jnp.where(sq > 0, sq, 1.)), 0.).mean()
-                    return (pref['e']**0.5)*le + (pref['f']**0.5)*lf, (le, lf)
+                if 'v' in pref:
+                    sq = ((batch_data['virial'] - v[0])**2).mean((1,2)) / f.shape[1]**2
+                    lv = sq.mean() if order == 'l2' else jnp.where(sq > 0, jnp.sqrt(jnp.where(sq > 0, sq, 1.)), 0.).mean()
+                losses = (le, lf, lv) if 'v' in pref else (le, lf)
+                return sum(pref[q]**(1 if order == 'l2' else .5)*l for q,l in zip('efv',losses)), losses
             loss_and_grad = value_and_grad(loss_ef, has_aux=True)
             return loss_ef, loss_and_grad
         else:
