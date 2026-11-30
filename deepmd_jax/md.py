@@ -200,8 +200,11 @@ class Simulation:
         # Chunk memory budget ~ chunk_size * n_bead * natoms.
         self._step_chunk_size = max(10, min(100, 100000 // (self._natoms * self._n_bead)))
         self._step_chunk_size = max(n for n in (10, 20, 50, 100) if n <= self._step_chunk_size)
-        self._model_deviation_paths = model_deviation_paths
-        self._use_model_deviation = len(model_deviation_paths) > 0
+        self._deviation_models = [load_model(path) for path in model_deviation_paths]
+        models = [self._model] + [m for m,_ in self._deviation_models]
+        models += [m.params['dplr_wannier_model_and_variables'][0] for m in models if m.params['type'] == 'dplr']
+        self._rcut = max(m.params['rcut'] for m in models)
+        self._sort_neighbors = any(m.params.get('use_mp',False) for m in models)
         self._remove_com_motion = remove_com_motion
         if neighbor_skin is None:
             self._neighbor_skin = 0.5 if "NPT" in self._routine else 0.3
@@ -213,9 +216,11 @@ class Simulation:
         if box.size == 1:
             self._initial_box = box.item() * jnp.ones(3)
         elif box.shape == (3,3) and (box == jnp.diag(jnp.diag(box))).all():
-            self._initial_box = jnp.diag(box)
+            self._initial_box = jnp.abs(jnp.diag(box))
         else:
             self._initial_box = box
+        if routine == 'NPT' and self._initial_box.shape == (3,3):
+            raise NotImplementedError('NPT requires an orthorhombic box.')
         self._state = None
         self._static_args = self._get_static_args(initial_position, use_neighbor_list_when_possible)
         shift = jax_md.space.free()[1]
@@ -299,10 +304,7 @@ class Simulation:
             return iso_pressure(self._energy_fn, state.position, box, self._natoms, kT,
                                 nbrs_nm=nbrs_nm) / PRESS_UNIT_CONVERSION
         self._pressure_fn = pressure_fn
-        if self._use_model_deviation:
-            self._deviation_energy_fns = [
-                self._get_energy_fn(load_model(path)) for path in self._model_deviation_paths
-            ]
+        self._deviation_energy_fns = [self._get_energy_fn(m) for m in self._deviation_models]
         self._init_fn, self._apply_fn = self._routine_fn(self._energy_fn,
                                                          self._shift_fn,
                                                          self._dt,
@@ -391,14 +393,8 @@ class Simulation:
             model_and_variables = (self._model, self._variables)
         model, variables = model_and_variables
         if model.params['type'] == 'dplr':
-            if self._current_box.size > 3:
-                raise NotImplementedError("dplr model currently only supports orthorhombic box")
             wc_model, wc_variables = model.params['dplr_wannier_model_and_variables']
-            p3mlr_fn = get_p3mlr_fn(
-                            self._current_box,
-                            model.params['dplr_beta'],
-                            resolution=model.params['dplr_resolution'],
-                        )
+            p3mlr_fn = get_p3mlr_fn(self._current_box, model.params['dplr_beta'], resolution=model.params['dplr_resolution'])
             qatoms_np, qwc_np = dplr_charges(
                 self._type_idx, model.params['dplr_q_atoms'], model.params['dplr_q_wc'],
                 wc_model.params['nsel'], self._model.params['ntypes'])
@@ -417,7 +413,7 @@ class Simulation:
                     q = jnp.concatenate([q, jnp.zeros((pad,), q.dtype)])
                     pos = jax.lax.with_sharding_constraint(pos, PSpec(None,'atom', None))
                     q = jax.lax.with_sharding_constraint(q, PSpec('atom'))
-                E = E + jax.vmap(p3mlr_fn,in_axes=(0,None,None))(pos,q,jnp.diag(box)).mean()
+                E = E + jax.vmap(p3mlr_fn,in_axes=(0,None,None))(pos,q,box).mean()
             return E
 
         def energy_fn(coord, nbrs_nm, perturbation=1., **kwargs):
@@ -459,7 +455,7 @@ class Simulation:
         '''
         if self._current_box.shape == (3,3):
             return False
-        return self._current_box.min() > 2 * (self._model.params['rcut'] + self._neighbor_skin) * (1.02 if "NPT" in self._routine else 1.)
+        return self._current_box.min() > 2 * (self._rcut + self._neighbor_skin) * (1.02 if "NPT" in self._routine else 1.)
 
     def _get_static_args(self, position, use_neighbor_list=True):
         '''
@@ -472,7 +468,7 @@ class Simulation:
         else:
             # For npt, include extra buffer for lattice selection !! not implemented yet
             box = jnp.diag(self._current_box) if self._current_box.shape == (3,) else self._current_box
-            lattice_args = compute_lattice_candidate(box[None], self._model.params['rcut'])
+            lattice_args = compute_lattice_candidate(box[None], self._rcut)
             static_args = nn.FrozenDict({'type_idx':tuple(self._type_idx), 'lattice':lattice_args, 'use_neighbor_list':False})
             return static_args
 
@@ -560,7 +556,7 @@ class Simulation:
                                 + KE_box + P_target * V
                                 - state.box_thermostat_work)
                     self._reporters["Invariant"] = _pimd_npt_invariant
-        if self._use_model_deviation:
+        if self._deviation_energy_fns:
             self._reporters["Model_Devi"] = lambda state, nbrs_nm: jnp.array([
                 -jax.grad(fn)(
                     state.position,
@@ -604,13 +600,11 @@ class Simulation:
             neighbor_buffer_ratio changes. Under PIMD, replicas are stacked
             along a leading P axis (see pimd.stack_typed_nbrs_per_bead).
         '''
-        models = [self._model] + ([self._model.params['dplr_wannier_model_and_variables'][0]] if self._model.params['type'] == 'dplr' else [])
         self._typed_nbr_fn = typed_neighbor_list(self._current_box,
                                                  self._type_idx,
                                                  self._type_count,
-                                                 self._model.params['rcut'] + self._neighbor_skin,
+                                                 self._rcut + self._neighbor_skin,
                                                  self._neighbor_buffer_ratio)
-        self._sort_neighbors = any(m.params.get('use_mp',False) for m in models)
         pos = self._state.position if position is None else position
         self._typed_nbrs = _pimd.stack_typed_nbrs_per_bead(
             self._typed_nbr_fn,pos if pos.ndim==3 else pos[None],self._current_box,self._n_bead)
@@ -638,8 +632,8 @@ class Simulation:
                     # Per-axis max shrinkage (fixed axes trivially contribute 0); per-axis min size.
                     shrink = (1 - state.box / typed_nbrs.reference_box).max()
                     error_code += ((shrink >
-                                    0.8 * self._neighbor_skin / (self._model.params['rcut'] + self._neighbor_skin))
-                                    | (state.box.min() < 2 * (self._model.params['rcut'] + self._neighbor_skin) * 1.02))
+                                    0.8 * self._neighbor_skin / (self._rcut + self._neighbor_skin))
+                                    | (state.box.min() < 2 * (self._rcut + self._neighbor_skin) * 1.02))
                 error_code += 2 * (jnp.asarray(typed_nbrs.did_buffer_overflow).any() > 0)
             is_nan = jnp.isnan(state.position).any() | jnp.isnan(state.velocity).any()
             is_inf = jnp.isinf(state.position).any() | jnp.isinf(state.velocity).any()
@@ -695,8 +689,6 @@ class Simulation:
             have moved more than dr_buffer_neighbor/2. Under PIMD the drift
             test reduces across beads and the stacked pytree is updated jointly.
         '''
-        rcut_static = self._model.params['rcut']
-
         def _drift_per_bead(typed_nbrs_single, position_N3, box):
             scale = typed_nbrs_single.reference_box / box
             scaled_position = (position_N3 % box) * scale
@@ -716,8 +708,7 @@ class Simulation:
             ref_box = typed_nbrs.reference_box[0]
             scale_max = (ref_box / box).max()
             safe_scale = scale_max * 1.02 if "NPT" in self._routine else scale_max
-            allowed_movement = ((rcut_static + self._neighbor_skin)
-                                - rcut_static * safe_scale) / 2
+            allowed_movement = ((self._rcut + self._neighbor_skin) - self._rcut * safe_scale) / 2
             max_movement = drift_fn(typed_nbrs.set(nbrs_nm=None), position, box)
             update_required = max_movement > allowed_movement - ref_box.min() * 1e-6
             profile = profile * (1 - 1/100) + 1/100 * update_required

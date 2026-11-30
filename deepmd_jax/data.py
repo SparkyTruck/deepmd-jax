@@ -396,21 +396,48 @@ class ExtXYZDataset(DatasetGroup):
               ''.join(['\n# \t\'%s\'' % abspath(p) for p in paths]))
 
 
+_octants = np.indices((2,2,2)).reshape(3,-1).T*2-1
+
+@jax.jit
+def _image_bound(h, sites, keep, cap, r, radius):
+    # Depth-first packets: one batch of pending parents per level, no frontier truncation.
+    depth = 14; last = .5**(depth+1); levels = jnp.arange(depth+1)
+    lanes = jnp.arange(min(32,max(1,32768//(len(sites)-1))))
+    shell = last*jnp.linalg.norm(_octants@h,axis=1).max()
+    def visit(state):
+        stack,n,keep,cap,R = state
+        z = jnp.where(n,levels,-1).max(); start = jnp.maximum(n[z]-len(lanes),0); a = .5**(z+2)
+        c = (stack[z,start+lanes,None,:]+a*_octants).reshape(-1,3)
+        live = ((lanes[:,None]<n[z]-start)&((z!=0)|(_octants[:,0]<0))).reshape(-1,1)
+        v = (c@h)[:,None]-sites; d2 = (v*v).sum(-1)
+        # Lower bound over descendant tile centers, including their final cutoff shell.
+        lo = jnp.linalg.norm(jnp.maximum(abs(v)-(a-last)*abs(h).sum(0),0.),axis=-1)-shell
+        hit = live & jnp.where(z+1==depth,lo<=r,d2<r*r)
+        seen = hit.any(0); keep = keep | seen | seen[::-1]; cap = jnp.maximum(cap,hit.sum(1).max())
+        wide = live & (d2<R*R)
+        R = jnp.where(z+1==depth,r,jnp.where((wide & ~keep).any() | (wide.sum(1)>cap).any(),(R+r)/2,R))
+        near = live & (lo<=R); split = (near & ~keep).any(1) | (near.sum(1)>cap)
+        stack = stack.at[z+1].set(c[jnp.nonzero(split,size=len(c))[0]])
+        return stack,n.at[z].set(start).at[z+1].set(split.sum()),keep,cap,R
+    state = jnp.zeros((depth+1,8*len(lanes),3)),(levels==0).astype(int),keep,cap,radius
+    return jax.lax.while_loop(lambda s:s[1].any(),visit,state)[2:]
+
 def compute_lattice_candidate(boxes, rcut, print_info=True):
-    N = 2  # This algorithm is heuristic and subject to change. Increase N in case of missing neighbors.
-    ortho = not vmap(lambda box: box - jnp.diag(jnp.diag(box)))(boxes).any()
-    recp_norm = jnp.linalg.norm((jnp.linalg.inv(boxes)), axis=-2)
-    n = np.ceil(rcut * recp_norm - 0.5).astype(int).max(0)
-    lattice_cand = jnp.stack(
-        np.meshgrid(range(-n[0], n[0] + 1), range(-n[1], n[1] + 1), range(-n[2], n[2] + 1), indexing='ij'),
-        axis=-1).reshape(-1, 3)
-    trial_points = jnp.stack(np.meshgrid(np.arange(-N, N + 1), np.arange(-N, N + 1), np.arange(-N, N + 1)),
-                             axis=-1).reshape(-1, 3) / (2 * N)
-    is_neighbor = jnp.linalg.norm((lattice_cand[:, None] - trial_points)[None] @ boxes[:, None], axis=-1) < rcut
-    lattice_cand = np.array(lattice_cand[is_neighbor.any((0, 2))])
-    lattice_max = is_neighbor.sum(1).max().item()
-    if print_info:
-        print('# Lattice vectors for neighbor images: Max %d out of %d candidates.' % (lattice_max, len(lattice_cand)))
-    return {'lattice_cand': tuple(map(tuple, lattice_cand)),
-            'lattice_max': lattice_max,
-            'ortho': ortho}
+    b = np.asarray(boxes,dtype=np.float64); rcut = float(rcut)
+    if (b==b[:1]).all(): b=b[:1]
+    ortho = not b[:,[0,0,1,1,2,2],[1,2,0,2,0,1]].any()
+    n = np.ceil(rcut*np.linalg.norm(np.linalg.inv(b),axis=1)-.5).astype(int)
+    ids = np.flatnonzero(n.any(1)); ids = ids[np.argsort(abs(np.linalg.det(b[ids])))]
+    g,mask,cap = b@b.transpose(0,2,1),{(0,0,0)},np.int64(1)
+    while len(ids):
+        i,ids = ids[0],ids[1:]; m = np.indices(2*n[i]+1).reshape(3,-1).T-n[i]
+        # Symmetric translation padding reuses executables and makes m -> -m a reversal.
+        pad = ((1<<max(5,(len(m)-1).bit_length()))+1-len(m))//2
+        sites = np.pad(m@b[i],((pad,pad),(0,0)),constant_values=np.inf)
+        keep = np.pad([tuple(v) in mask for v in m],pad)
+        keep,cap,R = jax.device_get(_image_bound(b[i],sites,keep,cap,rcut,rcut*(1+bool(len(ids)))))
+        mask.update(map(tuple,m[keep[pad:pad+len(m)]]))
+        covered = (n[ids]<=n[i]).all(1)&(np.linalg.eigvalsh(g[ids]-(rcut/float(R))**2*g[i])[:,0]>1e-12*g[i].trace())
+        ids = ids[~(covered | (b[ids]==b[i]).all((1,2)))]
+    if print_info: print('# Lattice vectors for neighbor images: Max %d out of %d candidates.' % (cap,len(mask)))
+    return dict(lattice_cand=tuple(sorted(mask)),lattice_max=int(cap),ortho=ortho)

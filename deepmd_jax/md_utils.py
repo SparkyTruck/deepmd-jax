@@ -16,6 +16,7 @@ from ase import Atoms
 from jax.sharding import PartitionSpec as PSpec
 
 from . import _print as print
+from .pimd import force_stress as pimd_force_stress
 from .utils import split, reorder_by_device, get_mask_by_device, Neighbors
 
 
@@ -149,25 +150,13 @@ def _write_xyz_frame(path, atoms, data, cell, step=None):
 
 
 def iso_pressure(energy_fn, position, box, n_atoms, kT, **kwargs):
-    """Isotropic pressure (eV/Å^3) from a uniform-strain derivative.
-
-    P = (N kT - dU/deps / 3) / V, where dU/deps is taken under
-    perturbation=(1+eps) on both real-space coord and box. PBC-correct since
-    the energy_fn handles the box internally.
-
-    For classical MD pass the full ``energy_fn``. For PIMD pass the bead-
-    averaged ML-only energy (the spring is V-independent in real coords and
-    must not enter the pressure).
-
-    The instantaneous-KE form ``(2KE - dU/deps) / (3V)`` would be equivalent at
-    equilibrium for classical MD; using N kT directly gives the same
-    expectation with smaller per-step noise, and is the centroid-virial
-    estimator for PIMD.
-    """
-    def U(eps):
-        return energy_fn(position, box=box, perturbation=(1 + eps), **kwargs)
-    dUdeps = jax.grad(U)(jnp.zeros((), position.dtype))
-    V = jnp.linalg.det(box) if box.ndim == 2 else jnp.prod(box)
+    """Isotropic pressure (eV/Å³); PIMD strains the centroid, not the internal modes."""
+    if position.ndim == 3:
+        _, strain = pimd_force_stress(energy_fn, position, box, jnp.ones((3,1), position.dtype), **kwargs)
+        dUdeps = strain[0]
+    else:
+        dUdeps = jax.grad(lambda eps: energy_fn(position, box=box, perturbation=1+eps, **kwargs))(jnp.zeros((), position.dtype))
+    V = jnp.abs(jnp.linalg.det(box)) if box.ndim == 2 else jnp.prod(box)
     return (n_atoms * kT - dUdeps / 3.0) / V
 
 

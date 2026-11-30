@@ -352,16 +352,14 @@ def message_fields(T_n4C, fields, K):
     return _map_atoms(local,K,(PSpec('atom'),specs,PSpec()),[PSpec('atom')]*len(fields))(T_n4C,fields,needed)
 
 def get_p3mlr_grid_size(box3, beta, resolution=5): # resolution=10 for better accuracy
-    M = tuple((box3*beta*resolution).astype(int))
-    return M
+    box3 = np.asarray(box3)
+    lengths = np.linalg.norm(box3, axis=1) if box3.ndim == 2 else box3
+    return tuple((lengths*beta*resolution).astype(int))
 
 def get_p3mlr_fn(box3_ref, beta, M=None, resolution=5): # PPPM long range with TSC assignment
     '''
-        Returns p3mlr_fn(coord_N3, q_N, box3). box3 is a runtime argument so that
-        gradients w.r.t. an (isotropically scaled, orthorhombic) box flow
-        through correctly — needed for NPT dynamics and stress. Grid size M is
-        chosen from box3_ref and frozen; recreate the function if box drifts
-        enough that M should change.
+        Returns p3mlr_fn(coord_N3, q_N, box3) for (3,) lengths or a (3,3) row-vector
+        cell. Mesh size is fixed from box3_ref; derivatives use the runtime cell.
     '''
     if M is None:
         M = get_p3mlr_grid_size(box3_ref, beta, resolution)
@@ -371,7 +369,11 @@ def get_p3mlr_fn(box3_ref, beta, M=None, resolution=5): # PPPM long range with T
     kint = jnp.stack(jnp.meshgrid(*[jnp.arange(m) for m in M], indexing='ij'))
     kint = (kint - MM/2) % MM - MM/2  # folded integer k-indices, box-independent
     def p3mlr_fn(coord_N3, q_N, box3): # coord in Angstrom, q in elementary charge, returns energy in eV
-        kgrid = 2*jnp.pi/box3[:,None,None,None] * kint
+        box_33 = jnp.diag(box3) if box3.ndim == 1 else box3
+        recp_33 = jnp.cross(jnp.roll(box_33,-1,axis=0), jnp.roll(box_33,-2,axis=0))
+        volume = (box_33[0]*recp_33[0]).sum()
+        recp_33 = recp_33.T / volume
+        kgrid = 2*jnp.pi*(recp_33[:,:,None,None,None]*kint[None]).sum(1)
         ksquare = (kgrid ** 2).sum(0)
         z = kint.astype(kgrid.dtype) / MM
         sinz = jnp.sin(jnp.pi*z)
@@ -379,11 +381,11 @@ def get_p3mlr_fn(box3_ref, beta, M=None, resolution=5): # PPPM long range with T
         Sk = (jnp.prod(1 - sinz**2 + 2/15*sinz**4, axis=0))**2
         k_nz = ksquare != 0
         ksquare_safe = jnp.where(k_nz, ksquare, 1.)
-        kfactor = (14.399645*2*jnp.pi/jnp.prod(box3)) * jnp.exp(-ksquare/(4*beta**2)) * w3k**2/(Sk*ksquare_safe)
+        kfactor = (14.399645*2*jnp.pi/jnp.abs(volume)) * jnp.exp(-ksquare/(4*beta**2)) * w3k**2/(Sk*ksquare_safe)
         kfactor = jnp.where(k_nz, kfactor, 0.)
 
         grid = jnp.zeros(M)
-        coord_3N = ((coord_N3 % box3) / box3 * M3).T
+        coord_3N = ((((coord_N3[:,:,None]*recp_33).sum(1)) % 1) * M3).T
         center_idx_3N = jnp.rint(coord_3N).astype(int) # in [0, M3]
         r_3N = coord_3N - center_idx_3N # lies in (-0.5, 0.5)
         fr_33N = jnp.stack([(r_3N-0.5)**2/2,

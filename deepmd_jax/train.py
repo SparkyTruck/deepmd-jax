@@ -857,8 +857,6 @@ def process_long_range_subset(subset, dplr_q_atoms, dplr_q_wc, dplr_beta, dplr_r
     '''
     data, type_idx, _ = subset.values()
     lattice_args = compute_lattice_candidate(data['box'], wc_model.params['rcut'])
-    if not lattice_args['ortho']:
-        raise ValueError('For "dplr" currently only orthorhombic boxes are supported.')
     type_idx = np.asarray(type_idx)
     use_neighborlist = bool(use_neighbor_list_when_possible and
                             len(lattice_args['lattice_cand']) == 1)
@@ -876,8 +874,8 @@ def process_long_range_subset(subset, dplr_q_atoms, dplr_q_wc, dplr_beta, dplr_r
 
     def lr_energy(coord, box, Ngrid):
         wc = wc_model.wc_predict(wc_variables, coord, box, static_args)
-        p3mlr_fn = get_p3mlr_fn(jnp.diag(box), dplr_beta, Ngrid)
-        return p3mlr_fn(jnp.concatenate([coord, wc]), jnp.concatenate([qatoms, qwc]), jnp.diag(box))
+        p3mlr_fn = get_p3mlr_fn(box, dplr_beta, Ngrid)
+        return p3mlr_fn(jnp.concatenate([coord, wc]), jnp.concatenate([qatoms, qwc]), box)
     
     @partial(jax.jit, static_argnums=(2,))
     def lr_energy_and_force(coord, box, Ngrid):
@@ -888,7 +886,7 @@ def process_long_range_subset(subset, dplr_q_atoms, dplr_q_wc, dplr_beta, dplr_r
         lr_energy_frames = []
         lr_force_frames = []
     for i in range(len(data['coord'])):
-        Ngrid = get_p3mlr_grid_size(np.diag(data['box'][i]), dplr_beta, resolution=dplr_resolution)
+        Ngrid = get_p3mlr_grid_size(data['box'][i], dplr_beta, resolution=dplr_resolution)
         e_lr, f_lr = lr_energy_and_force(data['coord'][i], data['box'][i], Ngrid)
         if keep_long_range:
             lr_energy_frames.append(np.asarray(e_lr))
