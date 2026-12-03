@@ -318,7 +318,17 @@ class typed_neighbor_list_fn():
     update: Callable = jax_md.dataclasses.static_field()
 
 
-def typed_neighbor_list(box, type_idx, type_count, rcut, buffer_ratio=1.2, K=None):
+def box_heights(box):
+    return box if box.ndim == 1 else 1 / jnp.linalg.norm(jnp.linalg.inv(box), axis=0)
+
+def box_scale(box, reference):
+    return (reference / box).max() if box.ndim == 1 else jnp.linalg.norm(jnp.linalg.solve(box, reference), ord=2)
+
+def neighbor_position(coord, box, reference):
+    if box.ndim == 1: return (coord % box) * (reference / box)
+    return ((coord @ jnp.linalg.inv(box)) % 1) * box_heights(reference)
+
+def typed_neighbor_list(box, type_idx, type_count, rcut, buffer_ratio=1.2, K=None, mask_self=True):
     '''
         Returns a typed neighbor list function that can be used to allocate and update neighbor lists.
         allocate_fn() and update_fn() accept real space coordinates but processes internally in fractional coordinates.
@@ -326,15 +336,17 @@ def typed_neighbor_list(box, type_idx, type_count, rcut, buffer_ratio=1.2, K=Non
     K = jax.device_count() if K is None else K
     type_idx = np.array(type_idx, dtype=int)
     type_count = tuple(type_count)
-    reference_box = box.astype(jnp.float32) # box at creation of typed_neighbor_list_fn; pass only this box to jax_md.neighbor_list
+    reference_box = box.astype(jnp.float32)
+    search_box = box_heights(reference_box)
+    displacement = jax_md.space.periodic(search_box)[0]
+    # Each reciprocal face height bounds that fractional component of any image.
+    metric = displacement if box.ndim == 1 else lambda a,b,**kw: jnp.abs(displacement(a,b,**kw)).max()
     type_mask_fns = get_type_mask_fns(type_count, K)
     idx_mask_fn = get_idx_mask_fn(type_count, K)
 
     def canonicalize(coord, box=reference_box):
-        # scale coord to reference_box and store in float32 fractional coordinates
-        box = box.astype(jnp.float32)
-        scale = reference_box / box  # (3,) per-axis; works for iso and semi_iso
-        coord = (coord.astype(jnp.float32) % box) * scale
+        # Map real positions to the fixed search torus in float32.
+        coord = neighbor_position(coord.astype(jnp.float32), box.astype(jnp.float32), reference_box)
         # shrink by 1e-7 from the boundary to avoid numerical issues
         coord = coord * (1-5e-7)
         # sort by type, pad each type, and partition to multiple devices
@@ -350,15 +362,12 @@ def typed_neighbor_list(box, type_idx, type_count, rcut, buffer_ratio=1.2, K=Non
             share a common layout.
         '''
         coord = canonicalize(coord, box)
-        displacement_fn = jax_md.space.periodic(reference_box)[0]
         # Measure the exact size of max neighbors for each atom type (still needed
         # to size the underlying jax_md neighbor list).
-        test_nbr = jax_md.partition.neighbor_list(displacement_fn,
-                                                  reference_box,
-                                                  rcut * (reference_box / box).max(), # worst-case per-axis shrink
-                                                  capacity_multiplier=1.,
-                                                  custom_mask_function=idx_mask_fn
-                                                ).allocate(coord)
+        def allocate_nbr(capacity):
+            return jax_md.partition.neighbor_list(metric, search_box, rcut,
+                capacity_multiplier=capacity, custom_mask_function=idx_mask_fn).allocate(coord)
+        test_nbr = allocate_nbr(1.)
         if knbr_override is None:
             knbr = np.array([
                     (type_mask(test_nbr.idx) < len(coord)).sum(1).max()
@@ -374,14 +383,9 @@ def typed_neighbor_list(box, type_idx, type_count, rcut, buffer_ratio=1.2, K=Non
         else:
             knbr = list(int(k) for k in knbr_override)
         # infer a total buffer from the max neighbors of each type
-        total_buffer_ratio = (sum(knbr)+1.01) / test_nbr.idx.shape[1]
+        total_buffer_ratio = (sum(knbr)+1.01) / max(1, test_nbr.idx.shape[1])
         # Allocate the neighbor list with the inferred buffer ratio
-        nbrs = jax_md.partition.neighbor_list(displacement_fn,
-                                              box,
-                                              rcut * (reference_box / box).max(), # worst-case per-axis shrink
-                                              capacity_multiplier=total_buffer_ratio * 1.1,
-                                              custom_mask_function=idx_mask_fn
-                                            ).allocate(coord)
+        nbrs = allocate_nbr(total_buffer_ratio * 1.1)
         if K>1: nbrs = nbrs.set(idx=jax.lax.with_sharding_constraint(nbrs.idx, PSpec('atom')))
         nbrs_nm, overflow = get_nm(nbrs, knbr)
         return TypedNeighborList(nbrs=nbrs,
@@ -406,7 +410,9 @@ def typed_neighbor_list(box, type_idx, type_count, rcut, buffer_ratio=1.2, K=Non
         '''
 
         # ensure idx is sharded by device
-        nbr_idx = jax.lax.with_sharding_constraint(nbrs.idx, PSpec('atom')) if K>1 else nbrs.idx
+        nbr_idx = nbrs.idx
+        if not nbr_idx.shape[1]: nbr_idx = jnp.full((len(nbr_idx),1),len(nbr_idx),nbr_idx.dtype)
+        if K>1: nbr_idx = jax.lax.with_sharding_constraint(nbr_idx, PSpec('atom'))
         type_count_each = -(-np.array(type_count)//K)        # type_count for each device after padding
         type_idx_each = np.cumsum([0] + list(type_count_each)) # type_idx for each device after padding
         N = type_idx_each[-1]*K
@@ -425,6 +431,9 @@ def typed_neighbor_list(box, type_idx, type_count, rcut, buffer_ratio=1.2, K=Non
                                     for idx in nbrs_idx
                                     ]).any()
         nbrs_nm = [[n[:,:-1] for n in nbrs_m] for nbrs_m in nbrs_nm]
+        if not mask_self: # Self images; keep JAX-MD's self-excluding capacity contract.
+            nbrs_nm = [[jnp.concatenate([n,jnp.arange(len(n))[:,None]],axis=-1) if i==j else n
+                        for j,n in enumerate(row)] for i,row in enumerate(nbrs_nm)]
         return Neighbors(nbrs_nm), overflow
 
     return typed_neighbor_list_fn(allocate=allocate_fn, update=update_fn)

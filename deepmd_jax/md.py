@@ -13,7 +13,7 @@ from jax.sharding import PartitionSpec as PSpec
 from . import _print as print
 from .data import compute_lattice_candidate
 from .utils import (load_model, norm_ortho_box, get_p3mlr_fn, reorder_by_device, dplr_charges, neighbor_spec)
-from .md_utils import (typed_neighbor_list, print_run_profile,
+from .md_utils import (typed_neighbor_list, box_heights, box_scale, neighbor_position, print_run_profile,
             prepare_dumps, write_dump_frame, iso_pressure)
 # Back-compat re-export; the ASE calculator now lives in ase_calc.py.
 from .ase_calc import DPJaxCalculator  # noqa: F401
@@ -450,27 +450,19 @@ class Simulation:
         return self._typed_nbrs.nbrs_nm if self._static_args['use_neighbor_list'] else None
 
     def _check_if_use_neighbor_list(self):
-        '''
-            Neighbor list currently only allowed for a sufficiently big orthorhombic box.
-        '''
-        if self._current_box.shape == (3,3):
-            return False
-        return self._current_box.min() > 2 * (self._rcut + self._neighbor_skin) * (1.02 if "NPT" in self._routine else 1.)
+        '''Check whether geometry permits pruning before measuring list capacity.'''
+        return bool((box_heights(self._current_box) > 2 * (self._rcut + self._neighbor_skin)).any())
 
     def _get_static_args(self, position, use_neighbor_list=True):
         '''
             Returns a FrozenDict of the complete set of static arguments for jit compilation.
         '''
         use_neighbor_list *= self._check_if_use_neighbor_list()
-        if use_neighbor_list:
-            static_args = nn.FrozenDict({'type_idx':tuple(self._type_idx), 'use_neighbor_list':True})
-            return static_args
-        else:
-            # For npt, include extra buffer for lattice selection !! not implemented yet
-            box = jnp.diag(self._current_box) if self._current_box.shape == (3,) else self._current_box
-            lattice_args = compute_lattice_candidate(box[None], self._rcut)
-            static_args = nn.FrozenDict({'type_idx':tuple(self._type_idx), 'lattice':lattice_args, 'use_neighbor_list':False})
-            return static_args
+        self._lattice_box = self._current_box
+        box = jnp.diag(self._lattice_box) if self._lattice_box.ndim == 1 else self._lattice_box
+        radius = self._rcut + (self._neighbor_skin if "NPT" in self._routine else 0.)
+        lattice_args = compute_lattice_candidate(box[None], radius)
+        return nn.FrozenDict(type_idx=tuple(self._type_idx), lattice=lattice_args, use_neighbor_list=bool(use_neighbor_list))
 
     def _generate_report_fn(self):
         '''
@@ -604,14 +596,23 @@ class Simulation:
                                                  self._type_idx,
                                                  self._type_count,
                                                  self._rcut + self._neighbor_skin,
-                                                 self._neighbor_buffer_ratio)
+                                                 self._neighbor_buffer_ratio,
+                                                 mask_self=len(self._static_args['lattice']['lattice_cand']) == 1)
         pos = self._state.position if position is None else position
         self._typed_nbrs = _pimd.stack_typed_nbrs_per_bead(
             self._typed_nbr_fn,pos if pos.ndim==3 else pos[None],self._current_box,self._n_bead)
-        self._typed_nbrs = jax.jit(self._cache_neighbors)(self._typed_nbrs)
+        # Use a list only if padded neighbors per atom are below half the atoms.
+        max_neighbors = max(sum(n.shape[-1] for n in row) for row in self._typed_nbrs.nbrs_nm.idx_nm)
+        if max_neighbors >= self._natoms / 2:
+            self._static_args = self._static_args.copy({'use_neighbor_list':False})
+            self._typed_nbrs = None
+        else:
+            self._typed_nbrs = jax.jit(self._cache_neighbors)(self._typed_nbrs)
 
     def _cache_neighbors(self, nbrs):
-        return nbrs.set(nbrs_nm=_pimd.pack_neighbors(nbrs.nbrs_nm,self._type_count,self._sort_neighbors))
+        Y = self._static_args['lattice']['lattice_max']
+        indices = jax.tree.map(lambda n:jnp.repeat(n,Y,axis=-1),nbrs.nbrs_nm)
+        return nbrs.set(nbrs_nm=_pimd.pack_neighbors(indices,self._type_count,self._sort_neighbors))
 
     def _get_check_hard_overflow_fn(self):
 
@@ -627,13 +628,11 @@ class Simulation:
                 Under PIMD the overflow flag reduces across beads via .any().
             '''
             error_code = 0
+            if "NPT" in self._routine:
+                shrink = 1 - 1 / box_scale(state.box, self._lattice_box)
+                error_code += (1 if self._static_args['use_neighbor_list'] else 8) * (
+                    shrink > 0.8 * self._neighbor_skin / (self._rcut + self._neighbor_skin))
             if self._static_args['use_neighbor_list']:
-                if "NPT" in self._routine:
-                    # Per-axis max shrinkage (fixed axes trivially contribute 0); per-axis min size.
-                    shrink = (1 - state.box / typed_nbrs.reference_box).max()
-                    error_code += ((shrink >
-                                    0.8 * self._neighbor_skin / (self._rcut + self._neighbor_skin))
-                                    | (state.box.min() < 2 * (self._rcut + self._neighbor_skin) * 1.02))
                 error_code += 2 * (jnp.asarray(typed_nbrs.did_buffer_overflow).any() > 0)
             is_nan = jnp.isnan(state.position).any() | jnp.isnan(state.velocity).any()
             is_inf = jnp.isinf(state.position).any() | jnp.isinf(state.velocity).any()
@@ -648,19 +647,17 @@ class Simulation:
             If error code is 0 or 4, return 0.
         '''
         FLAG_4 = False
-        if self._error_code & 1: # Box shrunk too much
-            self._neighbor_skin += 0.4
-            if self._check_if_use_neighbor_list():
+        if self._error_code & (1|8): # Search/image envelope exhausted: retry with a wider one.
+            self._neighbor_skin += 0.2
+            self._static_args = self._get_static_args(self._state.position, self._static_args['use_neighbor_list'])
+            if self._static_args['use_neighbor_list']:
                 self._construct_nbr_and_nbr_fn()
-            else:
-                self._static_args = self._get_static_args(self._state.position, use_neighbor_list=False)
         elif self._error_code & 2: # Need to reallocate neighbor list
             if self._error_code & 4: # Neighbor list buffer overflow twice
                 self._neighbor_buffer_ratio += 0.05
-            self._construct_nbr_and_nbr_fn()
+            self._static_args = self._get_static_args(self._state.position, self._static_args['use_neighbor_list'])
+            if self._static_args['use_neighbor_list']: self._construct_nbr_and_nbr_fn()
             FLAG_4 = True
-        elif self._error_code & 8: # Not fully implemented yet!!!
-            self._static_args = self._get_static_args(self._state.position, use_neighbor_list=False)
 
         # After resolving the error, reset the error code and regenerate functions
         if not (self._error_code == 0 or self._error_code == 4):
@@ -690,12 +687,11 @@ class Simulation:
             test reduces across beads and the stacked pytree is updated jointly.
         '''
         def _drift_per_bead(typed_nbrs_single, position_N3, box):
-            scale = typed_nbrs_single.reference_box / box
-            scaled_position = (position_N3 % box) * scale
+            scaled_position = neighbor_position(position_N3, box, typed_nbrs_single.reference_box)
             scaled_position = reorder_by_device(scaled_position, self._type_idx)
             return norm_ortho_box(
                 scaled_position - typed_nbrs_single.reference_position,
-                typed_nbrs_single.reference_box,
+                box_heights(typed_nbrs_single.reference_box),
             ).max()
 
         drift_fn = lambda nbrs, pos, box: jax.vmap(_drift_per_bead,in_axes=(0,0,None))(nbrs,pos,box).max()
@@ -706,11 +702,10 @@ class Simulation:
         def soft_update_nbrs(typed_nbrs, position, box, profile):
             position = position if position.ndim==3 else position[None]
             ref_box = typed_nbrs.reference_box[0]
-            scale_max = (ref_box / box).max()
-            safe_scale = scale_max * 1.02 if "NPT" in self._routine else scale_max
+            safe_scale = box_scale(box, ref_box) * 1.02 if "NPT" in self._routine else 1.
             allowed_movement = ((self._rcut + self._neighbor_skin) - self._rcut * safe_scale) / 2
             max_movement = drift_fn(typed_nbrs.set(nbrs_nm=None), position, box)
-            update_required = max_movement > allowed_movement - ref_box.min() * 1e-6
+            update_required = max_movement > allowed_movement - box_heights(ref_box).min() * 1e-6
             profile = profile * (1 - 1/100) + 1/100 * update_required
             typed_nbrs = jax.lax.cond(
                 update_required,
@@ -1017,6 +1012,7 @@ class Simulation:
         self._state = self._state.set(position=position)
         if box is not None:
             self._static_args = self._get_static_args(position, use_neighbor_list=self._static_args['use_neighbor_list'])
+            if self._static_args['use_neighbor_list']: self._construct_nbr_and_nbr_fn()
             self._gen_fn()
         self._keep_nbr_or_lattice_up_to_date()
         if "NPT" in self._routine:

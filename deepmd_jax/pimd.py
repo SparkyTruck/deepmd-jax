@@ -45,7 +45,7 @@ def pack_neighbors(nbrs_nm, counts, use_mp):
     return Neighbors(packed,[[order(n,padded[j]) for j,n in enumerate(row)] for row in packed] if use_mp else None)
 
 def apply_graphs(model, variables, coord_PN3, box_33, static_args, nbrs_nm):
-    '''Evaluate packed independent graphs; average energies or restore atomic outputs.'''
+    '''Evaluate independent graphs; average energies or restore atomic outputs.'''
     P = len(coord_PN3)
     if nbrs_nm is None:
         pred = vmap(lambda q:model.apply(variables,q,box_33,static_args)[0])(coord_PN3)

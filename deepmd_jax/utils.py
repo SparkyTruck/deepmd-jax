@@ -8,7 +8,6 @@ import flax.linen as nn
 import pickle, os, re
 from scipy.interpolate import PPoly, BPoly
 from jax.sharding import PartitionSpec as PSpec
-from jax.custom_batching import custom_vmap
 from . import _print as print, mesh
 
 @jax.jit
@@ -69,14 +68,6 @@ def invariant_features(T_nW, T_n3W, T_n6W, A, use_2nd):
         T_nYW = concat([T_nYW,T_n6W],axis=1)
     return jnp.matmul(T_axis_nYA.swapaxes(1,2),T_nYW)
 
-def gather_neighbors(x_MX, nbr_Nm, groups=32):
-    N, m = nbr_Nm.shape
-    B = min(groups, max(1, N//groups))
-    n = -(-N//B)
-    nbr_Bnm = jnp.pad(nbr_Nm, ((0,B*n-N),(0,0)), constant_values=len(x_MX)).reshape(B,n,m)
-    x_BMX = jnp.broadcast_to(x_MX, (B,) + x_MX.shape)
-    return vmap(lambda x,i: x[i])(x_BMX, nbr_Bnm).reshape(B*n,m,*x_MX.shape[1:])[:N]
-
 def get_relative_coord(coord_N3, box_33, type_count, lattice_args, nbrs_nm=None, K=None):
     K = 1 if nbrs_nm is None else (jax.device_count() if K is None else K)
     specs = [[PSpec('atom')]*len(type_count) for _ in type_count]
@@ -88,32 +79,32 @@ def _relative_coord(coord_N3, box_33, type_count, lattice_args, nbrs_nm, K):
         coord_N3, box_33 = [lax.pcast(x,'atom',to='varying') for x in (coord_N3,box_33)]
     x_n3m, r_nm = [], []
     coord_n3 = split(coord_N3, type_count, K=K)
+    lattice_cand = jnp.array(lattice_args['lattice_cand']) if lattice_args is not None else jnp.zeros((1,3))
+    X, Y = len(lattice_cand), lattice_args['lattice_max'] if lattice_args is not None else 1
     for i in range(len(type_count)):
         x, r = [], []
         for j in range(len(type_count)):
             N, M = type_count[i], len(coord_n3[j])
             if N * M == 0:
-                M = M*lattice_args['lattice_max'] if nbrs_nm is None else nbrs_nm[i][j].shape[1]
+                M = M*Y if nbrs_nm is None else nbrs_nm[i][j].shape[1]
                 x_N3M = jnp.ones((N, 3, M), dtype=coord_N3.dtype)
                 r_NM = jnp.ones((N, M), dtype=coord_N3.dtype)
             else:
                 if nbrs_nm is None:
-                    lattice_cand = jnp.array(lattice_args['lattice_cand'])
-                    X, Y = len(lattice_cand), lattice_args['lattice_max']
                     x_N3M = shift(coord_n3[j] - coord_n3[i][:,None], box_33).transpose(0,2,1)
-                    if X > 1:
-                        x_N3MX = x_N3M[...,None] - (lattice_cand @ box_33).T[:,None]
-                        if X == Y:
-                            x_N3M = x_N3MX.reshape(N,3,-1)
-                        else:
-                            r_NMX = jnp.linalg.norm(jnp.where(jnp.abs(x_N3MX) > 1e-15, x_N3MX, 1e-15), axis=1)
-                            idx_NMY = jnp.argpartition(r_NMX, lattice_args['lattice_max'], axis=-1)[:,:,:lattice_args['lattice_max']]
-                            x_N3M = jnp.take_along_axis(x_N3MX, idx_NMY[:,None], axis=-1).reshape(N,3,-1)
-                    r_NM = jnp.linalg.norm(jnp.where(jnp.abs(x_N3M) > 1e-15, x_N3M, 1e-15), axis=1)
                 else:
                     center_n3 = coord_n3[i] if K == 1 else lax.dynamic_slice_in_dim(coord_n3[i],lax.axis_index('atom')*N,N)
-                    x_N3M = shift(gather_neighbors(coord_n3[j], nbrs_nm[i][j],groups=max(1,32//K)) - center_n3[:,None], box_33).transpose(0,2,1)
-                    r_NM = jnp.linalg.norm(jnp.where(jnp.abs(x_N3M) > 1e-15, x_N3M, 1e-15), axis=1) * (nbrs_nm[i][j] < len(coord_n3[j]))
+                    x_N3M = shift(coord_n3[j][nbrs_nm[i][j][:,::Y]] - center_n3[:,None], box_33).transpose(0,2,1)
+                if X > 1:
+                    x_N3MX = x_N3M[...,None] - (lattice_cand @ box_33).T[:,None]
+                    if X != Y:
+                        r_NMX = jnp.linalg.norm(jnp.where(jnp.abs(x_N3MX) > 1e-15, x_N3MX, 1e-15), axis=1)
+                        idx_NMY = jnp.argpartition(r_NMX, Y, axis=-1)[:,:,:Y]
+                        x_N3MX = jnp.take_along_axis(x_N3MX, idx_NMY[:,None], axis=-1)
+                    x_N3M = x_N3MX.reshape(N,3,-1)
+                r_NM = jnp.linalg.norm(jnp.where(jnp.abs(x_N3M) > 1e-15, x_N3M, 1e-15), axis=1)
+                if nbrs_nm is not None:
+                    r_NM = r_NM * (nbrs_nm[i][j] < len(coord_n3[j]))
                     x_N3M = x_N3M * (nbrs_nm[i][j] < len(coord_n3[j]))[:,None]
             x.append(x_N3M)
             r.append(r_NM)
@@ -158,11 +149,6 @@ def embedding_polynomial(x_nm, coeff_nm6W):
     x_nm = x_nm.astype(jnp.result_type(x_nm, coeff_nm6W))
     return lax.polynomial(x_nm[...,None], [coeff_nm6W[...,i,:] for i in range(5,-1,-1)])
 
-@custom_vmap
-def _extra_matmul_batch(R,E):return jnp.array(False)
-@_extra_matmul_batch.def_vmap
-def _extra_matmul_batch_rule(size,batched,R,E):return jnp.array(True),False
-
 _tf32_matmul = partial(jnp.matmul,precision='TF32_TF32_F32_X3')
 
 @jax.custom_jvp
@@ -179,11 +165,7 @@ _batched_accumulate = jax.checkpoint(_batched_accumulate)
 def embedding_accumulate(R_nXm, E_nmW):
     if (_FAST_TF32 and R_nXm.size and E_nmW.size and not jax.config.x64_enabled and R_nXm.dtype == E_nmW.dtype == jnp.float32
             and jax.config.jax_default_matmul_precision == 'float32'):
-        def fast(R,E):
-            # Only fusion/checkpoint boundaries differ under vmap, not arithmetic.
-            batched=_extra_matmul_batch(lax.stop_gradient(R),lax.stop_gradient(E))
-            return lax.cond(batched,_batched_accumulate,_tf32_matmul,R,E)
-        return lax.platform_dependent(R_nXm,E_nmW,default=jnp.matmul,cuda=fast)
+        return lax.platform_dependent(R_nXm,E_nmW,default=jnp.matmul,cuda=_batched_accumulate)
     return R_nXm @ E_nmW
 
 MEM_CAP = None

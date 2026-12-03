@@ -5,7 +5,7 @@ setup(
     version='0.2.1',
     packages=find_packages(),
     install_requires=[
-        'jax[cuda12]>=0.12.0.1',
+        'jax[cuda12]>=0.12.1',
         'flax',
         'optax',
         'jax-md',

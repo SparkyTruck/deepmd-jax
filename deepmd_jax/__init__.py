@@ -2,8 +2,8 @@ import os
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
 os.environ.setdefault('PJRT_GPU_ENABLE_ASYNC_DISPATCH', '1')
 import jax
-if jax.__version_info__ < (0,12,0,1):
-    raise ImportError(f'DeepMD-jax requires JAX >= 0.12.0.1 (found {jax.__version__}). Run: pip install -e .')
+if jax.__version_info__ < (0,12,1):
+    raise ImportError(f'DeepMD-jax requires JAX >= 0.12.1 (found {jax.__version__}). Run: pip install -e .')
 import numpy as np
 import warnings
 warnings.simplefilter(action='ignore', category=UserWarning)
