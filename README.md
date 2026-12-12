@@ -52,7 +52,7 @@ train(
 )
 ```
 
-The default values for the other arguments in [`train()`](https://github.com/SparkyTruck/deepmd-jax/blob/main/deepmd_jax/train.py) like learning rate, batch size, model width, etc. are usually a solid baseline. The one parameter you may want to change is `mp=True` to enable DP-MP for better accuracy.
+In [`train()`](deepmd_jax/train.py), use `mp=0` for DP, `mp=1` for DP-MP, or `mp=2` for DP-MP with an additional linear exchange for higher accuracy. The default (`mp=False`) and legacy DP-MP (`mp=True`) are unchanged. Fine-tuning keeps the checkpoint's architecture.
 
 ### Step 3: Perform a Simulation
 

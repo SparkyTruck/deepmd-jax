@@ -3,10 +3,23 @@ import jax
 from jax import vmap, value_and_grad, lax
 import flax.linen as nn
 from .utils import *
+from .mp_transport import first_message, message_invariants
 from jax.sharding import PartitionSpec as PSpec
+
+_MP_VARIANTS = (None, 'a4_v1', 'full_v1')
 
 class DPModel(nn.Module):
     params: dict
+
+    @property
+    def _mp_depth(self):
+        variant = self.params.get('mp_variant')
+        if variant not in _MP_VARIANTS:
+            raise ValueError(f'Unknown checkpoint MP variant: {variant!r}.')
+        if variant is not None and not self.params.get('use_mp', False):
+            raise ValueError('The checkpoint MP variant requires use_mp=True.')
+        return _MP_VARIANTS.index(variant)
+
     def get_input(self, coord, static_args, nbrs_nm):
         type_idx = np.asarray(static_args['type_idx'])
         valid_types = self.params['valid_types']
@@ -32,6 +45,7 @@ class DPModel(nn.Module):
             
     @nn.compact
     def __call__(self, coord_N3, box_33, static_args, nbrs_nm=None):
+        mp_depth = self._mp_depth
         if nbrs_nm is None and static_args.get('use_neighborlist', False):
             type_idx = tuple(static_args['type_idx'])
             type_count = tuple(np.bincount(type_idx, minlength=self.params['ntypes']))
@@ -51,23 +65,39 @@ class DPModel(nn.Module):
         x_norm_n3m = [[x/(r+1e-16)[:,None] for x,r in zip(X,R)] for X,R in zip(x_n3m,r_nm)]
         R_n3m = [[3**0.5 * sr[:,None] * x for sr,x in zip(SR,X)] for SR,X in zip(sr_norm_nm,x_norm_n3m)]
         R_n4m = [[concat([sr[:,None],r], axis=1) for sr,r in zip(SR,R)] for SR,R in zip(sr_norm_nm,R_n3m)]
-        R_nselXm = [[environment_matrix(sr,x,self.params['use_2nd']) for sr,x
-                    in zip(sr_norm_nm[i],x_norm_n3m[i])] for i in nsel]
+        extra_nD = [None]*len(nsel)
         # compute embedding net and atomic features T
         if not self.params.get('use_mp', False): # original DP without message passing
+            R_nselXm = [[environment_matrix(sr,x,self.params['use_2nd']) for sr,x
+                        in zip(sr_norm_nm[i],x_norm_n3m[i])] for i in nsel]
             T_NselXW = concat([sum([embedding_net(self.params['embed_widths'])(sr[:,:,None],compress,rx) for sr,rx in
                         zip(sr_centernorm_nm[nsel[i]], R_nselXm[i])]) for i in range(len(nsel))], K=K) / self.params['Nnbrs']
-        else: # Message Passing: Compute atomic features T; linear transform, add into F; Y=#types; B=2C, D=4C
+        else: # Message Passing: Y=#types; B=2C, D=4C
             C, E = self.params['embed_widths'][-1], self.params['embedMP_widths'][0]
-            embed_nselmE = [[embedding_net(self.params['embed_widths']+(E,), out_linear_only=True)(sr[:,:,None],
-                            compress) for sr in sr_centernorm_nm[nsel[i]]] for i in range(len(nsel))]
+            centers = range(len(type_count)) if mp_depth else nsel
+            embed_nmE = [[embedding_net(self.params['embed_widths']+(E,), out_linear_only=True)(sr[:,:,None],
+                            compress) for sr in sr_centernorm_nm[i]] for i in centers]
             embed_2_nmC = [[[embedding_net(self.params['embed_widths'])(sr[:,:,None],compress) for sr in SR]
                             for SR in sr_centernorm_nm] for _ in range(2)]
             T_n4B = [sum([embedding_accumulate(r4,concat([e0,e1],axis=-1)) for r4,e0,e1 in zip(R4,E0,E1)])
                       / self.params['Nnbrs'] for R4,E0,E1 in zip(R_n4m,embed_2_nmC[0],embed_2_nmC[1])]
             T_2_n4C = [[t[...,k*C:(k+1)*C] for t in T_n4B] for k in range(2)]
-            T_nD = [(t[:,:,None]*t[:,:,:4,None]).sum(1).reshape(-1,4*C) for t in T_2_n4C[0]]
-            T_n3C = [t[:,1:] for t in T_2_n4C[0]]
+            context_n4B = T_n4B
+            if mp_depth:
+                from .initial_products import initial_products
+                R_nYm = [[concat([environment_matrix(sr,x,self.params['use_2nd']),sr[:,None]*tensor_3to7(x,axis=1)/7**.5],axis=1)
+                          for sr,x in zip(SR,X)] for SR,X in zip(sr_norm_nm,x_norm_n3m)]
+                R_n13m = [[rx[:,4:] if self.params['use_2nd'] else concat([
+                    environment_matrix(sr,x,True)[:,4:],rx[:,-7:]],axis=1)
+                    for rx,sr,x in zip(RX,SR,X)] for RX,SR,X in zip(R_nYm,sr_norm_nm,x_norm_n3m)]
+                QH_n13B = [sum([embedding_accumulate(rx,concat([e0,e1],axis=-1)) for rx,e0,e1 in zip(RX,E0,E1)])
+                          / self.params['Nnbrs'] for RX,E0,E1 in zip(R_n13m,embed_2_nmC[0],embed_2_nmC[1])]
+                context_nXB = [concat([t,qh],axis=1) for t,qh in zip(T_n4B,QH_n13B)]
+                context_n4B = [t+initial_products(map_inputs=True,name=f'initial_products_{z}')(x)*m[:,None,None]
+                    for t,x,m,z in zip(T_n4B,context_nXB,split(mask,type_count,K=K),self.params['valid_types'])]
+            context_2_n4C = [[t[...,k*C:(k+1)*C] for t in context_n4B] for k in range(2)]
+            T_nD = [(t[:,:,None]*t[:,:,:4,None]).sum(1).reshape(-1,min(4,C)*C) for t in context_2_n4C[0]]
+            T_n3C = [t[:,1:] for t in context_2_n4C[0]]
             def get_F_args(i,j):
                 S_n1E = linear_norm(E)(T_nD[i])[:,None]
                 W_DE, norm_s_1 = linear_norm(E)(T_nD[j], params_only=True)
@@ -75,23 +105,56 @@ class DPModel(nn.Module):
                 W_CE, norm_v_1 = linear_norm(E)(T_n3C[j], params_only=True)
                 return (W_DE,norm_s_1,W_CE,norm_v_1,nbrs_nm[i][j] if nbrs_nm is not None else None,
                         order_nm[i][j] if order_nm is not None else None,R_n3m[i][j],S_n1E,V_n31E), (self.param('layer_norm_%d_%d'%(i,j), ones_init, (1,))**2 if self.params['atomic'] else 1)
-            args_nselY = [[get_F_args(i,j) for j in range(len(type_count))] for i in nsel]
-            F_Ynsel = [message_fields(t,[a[j][0] for a in args_nselY],K) for j,t in enumerate(T_2_n4C[1])]
-            F_nselmE = [[(F_Ynsel[j][i]+emb)*args_nselY[i][j][1] for j,emb in enumerate(EMB)] for i,EMB in enumerate(embed_nselmE)]
-            T_NselXW = concat([sum([embedding_net(self.params['embedMP_widths'], in_bias_only=True,
-                        dt_layers=range(2,len(self.params['embedMP_widths'])))(f, reducer=rx)
-                        for f,rx in zip(F,RX)]) for F,RX in zip(F_nselmE, R_nselXm)],K=K) / self.params['Nnbrs'] 
+            args_nY = [[get_F_args(i,j) for j in range(len(type_count))] for i in centers]
+            F_Yn = [message_fields(t,[a[j][0] for a in args_nY],K) for j,t in enumerate(context_2_n4C[1])]
+            F_nmE = [[(F_Yn[j][i]+emb)*args_nY[i][j][1] for j,emb in enumerate(EMB)] for i,EMB in enumerate(embed_nmE)]
+            if mp_depth:
+                embed_mp_nmW = [[embedding_net(self.params['embedMP_widths'], in_bias_only=True,
+                            dt_layers=range(2,len(self.params['embedMP_widths'])))(f) for f in F] for F in F_nmE]
+                T_nYW = [sum([embedding_accumulate(rx,e) for rx,e in zip(RX,E)]) / self.params['Nnbrs']
+                          for RX,E in zip(R_nYm,embed_mp_nmW)]
+                masks = split(mask,type_count,K=K)
+                sender_n4C = [t*m[:,None,None] for t,m in zip(T_2_n4C[1],masks)]
+                U_n6H = first_message(4,name='first_transport')(sender_n4C,embed_mp_nmW,
+                    sr_norm_nm,x_norm_n3m,nbrs_nm,order_nm,K)
+                U_n6H = [u/self.params['Nnbrs'] for u in U_n6H]
+                if mp_depth == 2:
+                    F_nselmW = linear_message()([t[:,:4] for t in T_nYW],R_n3m,nsel,nbrs_nm,order_nm,K)
+                    T_nYW = [T_nYW[i]+sum([embedding_accumulate(rx,f) for rx,f in zip(R_nYm[i],F)])
+                             / self.params['Nnbrs'] for i,F in zip(nsel,F_nselmW)]
+                else:
+                    T_nYW = [T_nYW[i] for i in nsel]
+                extra_nD = message_invariants(4,name='transport_readout')(U_n6H,[t[:,:-7] for t in T_nYW],nsel)
+                T_NselYW = concat(T_nYW,K=K)
+                T_NselXW, T_Nsel7W = T_NselYW[:,:-7], T_NselYW[:,-7:]
+            else:
+                R_nselXm = [[environment_matrix(sr,x,self.params['use_2nd']) for sr,x
+                            in zip(sr_norm_nm[i],x_norm_n3m[i])] for i in nsel]
+                T_NselXW = concat([sum([embedding_net(self.params['embedMP_widths'], in_bias_only=True,
+                            dt_layers=range(2,len(self.params['embedMP_widths'])))(f, reducer=rx)
+                            for f,rx in zip(F,RX)]) for F,RX in zip(F_nmE, R_nselXm)],K=K) / self.params['Nnbrs']
         # compute fitting net with input G = T @ T_sub; energy is sum of output; A for any axis dimension
         T_NselW, T_Nsel3W, T_Nsel6W = T_NselXW[:,0]+self.param('Tbias',zeros_init,T_NselXW.shape[-1:]), T_NselXW[:,1:4], T_NselXW[:,4:] 
-        G_NselAW = invariant_features(T_NselW,T_Nsel3W,T_Nsel6W,A,self.params['use_2nd'])
+        if mp_depth:
+            use_2nd = self.params['use_2nd']
+            counts = [type_count[i] for i in nsel]
+            moments = zip(*(split(T,counts,K=K) for T in (T_NselW,T_Nsel3W,T_Nsel6W)))
+            deltas = [self.param(f"axis_delta_{self.params['valid_types'][i]}",zeros_init,
+                                 (2+int(use_2nd),T_NselW.shape[-1],A)) for i in nsel]
+            G_NselAW = concat([invariant_features(*T,A,use_2nd,delta)
+                               for T,delta in zip(moments,deltas,strict=True)],K=K)
+            G_NselAW = concat([G_NselAW,T_Nsel7W[:,:,:A].swapaxes(1,2) @ T_Nsel7W],axis=1)
+            G_NselAW = concat([G_NselAW,tensor_cubic_trace(T_Nsel6W)],axis=1)
+        else:
+            G_NselAW = invariant_features(T_NselW,T_Nsel3W,T_Nsel6W,A,self.params['use_2nd'])
         debug = T_NselXW
         if not self.params['atomic']: # Energy prediction
-            fit_n1 = [fitting_net(self.params['fit_widths'])(G) for G in split(G_NselAW.reshape(G_NselAW.shape[0],-1),type_count,0,K=K)]
+            fit_n1 = [fitting_net(self.params['fit_widths'])(G,extra) for G,extra in zip(split(G_NselAW.reshape(G_NselAW.shape[0],-1),type_count,0,K=K),extra_nD)]
             pred = (mask * concat([f[:,0]+Eb for f,Eb in zip(fit_n1,self.params['Ebias'])], K=K)).sum()
         else: # Atomic prediction
             out_norm = np.broadcast_to(self.params['out_norm'], (self.params['ntypes'],))
             sel_count = [type_count[i] for i in nsel]
-            fit_nselW = [fitting_net(self.params['fit_widths'], use_final=self.params['type'] == 'atomic_scalar')(G) for G in split(G_NselAW.reshape(G_NselAW.shape[0],-1),sel_count,0,K=K)]
+            fit_nselW = [fitting_net(self.params['fit_widths'], use_final=self.params['type'] == 'atomic_scalar')(G,extra) for G,extra in zip(split(G_NselAW.reshape(G_NselAW.shape[0],-1),sel_count,0,K=K),extra_nD)]
             real_type_count = np.bincount(static_args['type_idx'], minlength=self.params['ntypes'])
             if self.params['type'] == 'atomic_scalar':
                 pred = [f[:real_type_count[t],0] * out_norm[t] + self.params['Ebias'][t] for t,f in zip(self.params['nsel'],fit_nselW)]

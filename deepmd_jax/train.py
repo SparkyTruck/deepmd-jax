@@ -7,7 +7,7 @@ import flax.linen as nn
 from functools import partial
 from .utils import get_p3mlr_fn, get_p3mlr_grid_size, load_model, save_model, compress_model, dplr_charges, get_max_nbrs, neighborlist_is_efficient, assert_type_idx_in_valid_types
 from .data import Dataset, compute_lattice_candidate, get_atomic_stats
-from .dpmodel import DPModel
+from .dpmodel import DPModel, _MP_VARIANTS
 from typing import Union, List
 import tempfile
 import os
@@ -20,7 +20,7 @@ def train(
     val_data_path: Union[str, List[str]] = None,
     save_path: str = 'model.pkl',
     step: int = 1000000,
-    mp: bool = False,
+    mp: Union[bool, int] = False,
     atomic_sel: List[int] = None,
     embed_widths: List[int] = [32,32,64],
     embed_mp_widths: List[int] = [64,64,64],
@@ -81,10 +81,11 @@ def train(
             train_data: path to training data (str) or list of paths to training data (List[str]).
             val_data: path to validation data (str) or list of paths to validation data (List[str]).
             step: number of training steps. Depending on dataset size, expect 1e5-1e7 for energy models and 1e5-1e6 for wannier models.
-            mp: whether to use message passing model for more accuracy at a higher cost.
+            mp: 0 for DP, 1 for the faster DP-MP, 2 for full DP-MP (adds a later linear exchange).
+                False is the default and selects DP; True preserves legacy DP-MP.
             atomic_sel: Selects the atom types for prediction. Must be provided for atomic models.
             embed_widths: Widths of the embedding neural network.
-            embed_mp_widths: Widths of the embedding neural network in message passing. Only used when mp == True.
+            embed_mp_widths: Widths of the embedding neural network, used only with message passing.
             fit_widths: Widths of the fitting neural network.
             axis_neurons: Number of axis neurons to project the atomic features before the fitting network. Recommended range: 8-16.
             lr: learning rate at start. If None, defaults to 0.002 for energy and 0.01 for atomic models.
@@ -132,6 +133,14 @@ def train(
     '''
     
     TIC = time.time()
+    if init_model_path is None:
+        if isinstance(mp, (bool, np.bool_)):
+            mp_variant = None
+        elif isinstance(mp, (int, np.integer)) and mp in range(len(_MP_VARIANTS)):
+            mp_variant = _MP_VARIANTS[mp]
+        else:
+            raise ValueError('mp must be 0, 1, 2, False or True.')
+        mp = bool(mp)
     if jax.device_count() > 1:
         print('# Note: Currently only one device will be used for training.')
 
@@ -346,6 +355,8 @@ def train(
             'out_norm': atomic_stats[1] if 'atomic' in model_type else 1.,
             **train_data.get_stats(rcut, getstat_bs),
         }
+        if mp_variant is not None:
+            params['mp_variant'] = mp_variant
         if model_type == 'dplr':
             params.update({
                 'dplr_wannier_model_and_variables': (wc_model, wc_variables),

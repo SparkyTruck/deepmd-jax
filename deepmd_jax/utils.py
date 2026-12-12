@@ -50,6 +50,12 @@ def concat(array_list, axis=0, K=1): # concatenate subarray into list of arrays 
 def tensor_3to6(x, axis, bias=0):
     return jnp.concatenate([x**2-bias, 2**0.5 * x * jnp.roll(x,shift=1,axis=axis)], axis=axis)
 
+def tensor_3to7(x, axis):
+    x, y, z = jnp.moveaxis(x, axis, 0)
+    r2 = x*x + y*y + z*z
+    return jnp.stack([7**0.5/2*z*(5*z*z-3*r2), (21/8)**0.5*x*(5*z*z-r2), (21/8)**0.5*y*(5*z*z-r2),
+                      105**0.5/2*z*(x*x-y*y), 105**0.5*x*y*z, (35/8)**0.5*x*(x*x-3*y*y), (35/8)**0.5*y*(3*x*x-y*y)], axis=axis)
+
 def _map_atoms(fn, K, in_specs, out_specs):
     return jax.shard_map(fn,mesh=mesh,in_specs=in_specs,out_specs=out_specs) if K>1 else fn
 
@@ -60,13 +66,26 @@ def environment_matrix(sr_nm, x_n3m, use_2nd):
         R += [3*sr_nm*(v**2-1/3) for v in (x_nm,y_nm,z_nm)] + [3*sr_nm*(2**.5*v*w) for v,w in ((x_nm,z_nm),(y_nm,x_nm),(z_nm,y_nm))]
     return jnp.stack(R,axis=1)
 
-def invariant_features(T_nW, T_n3W, T_n6W, A, use_2nd):
+def invariant_features(T_nW, T_n3W, T_n6W, A, use_2nd, delta_lWA=None):
     T_nYW = concat([T_nW[:,None],T_n3W],axis=1)
     T_axis_nYA = T_nYW[:,:,:A]
     if use_2nd:
         T_axis_nYA = concat([T_axis_nYA,tensor_3to6(T_n3W[:,:,A:2*A],axis=1)+T_n6W[:,:,A:2*A]],axis=1)
         T_nYW = concat([T_nYW,T_n6W],axis=1)
+    if delta_lWA is not None:
+        from .angular_map_features import mix_axis
+        return mix_axis(T_nYW,T_axis_nYA,delta_lWA,use_2nd)
     return jnp.matmul(T_axis_nYA.swapaxes(1,2),T_nYW)
+
+def tensor_cubic_trace(Q_N6W):
+    N, W = Q_N6W.shape[0], Q_N6W.shape[-1]
+    if not Q_N6W.shape[1]:
+        return jnp.zeros((N,1,W), dtype=Q_N6W.dtype)
+    s = 2**-0.5
+    Q_N33W = Q_N6W[:,[0,4,3,4,1,5,3,5,2]].reshape(N,3,3,W)
+    Q_N33W *= jnp.asarray([[1,s,s],[s,1,s],[s,s,1]], dtype=Q_N6W.dtype)[None,:,:,None]
+    Q2_N33W = jnp.einsum('nijw,njkw->nikw',Q_N33W,Q_N33W)
+    return jnp.einsum('nijw,njiw->nw',Q2_N33W,Q_N33W)[:,None]
 
 def get_relative_coord(coord_N3, box_33, type_count, lattice_args, nbrs_nm=None, K=None):
     K = 1 if nbrs_nm is None else (jax.device_count() if K is None else K)
@@ -228,10 +247,13 @@ class fitting_net(nn.Module):
     widths: list
     use_final: bool = True
     @nn.compact
-    def __call__(self, x):
+    def __call__(self, x, extra=None):
         for i in range(len(self.widths)):
             x_prev = x
-            x = nn.tanh(Dense(self.widths[i], kernel_init=original_init, bias_init=std_init)(x))
+            x = Dense(self.widths[i], kernel_init=original_init, bias_init=std_init)(x)
+            if i == 0 and extra is not None:
+                x += Dense(self.widths[i],use_bias=False,kernel_init=zeros_init,name='message')(extra)
+            x = nn.tanh(x)
             if i > 0 and self.widths[i] == self.widths[i-1]:
                 dt = self.param('dt'+str(i), fit_dt_init, (self.widths[i],))
                 x = x * dt + x_prev 
@@ -241,10 +263,11 @@ class fitting_net(nn.Module):
 
 class linear_norm(nn.Module):
     width: int
+    norm_init: object = ones_init
     @nn.compact
     def __call__(self, x, params_only=False):
         dense = Dense(self.width, kernel_init=linear_init, use_bias=False)
-        y, norm = dense(x), self.param('norm',ones_init,(1,))
+        y, norm = dense(x), self.param('norm',self.norm_init,(1,))
         return (dense.get_variable('params','kernel'), norm) if params_only else y * norm
 
 class Neighbors(NamedTuple):
@@ -319,7 +342,7 @@ def message_fields(T_n4C, fields, K):
         return [next(values) if f[6].size else jnp.empty((f[6].shape[0],f[6].shape[-1],f[7].shape[-1]),
             jnp.result_type(T_n4C,*f[:4],*f[6:])) for f in fields]
     def project(T_N4C, fields):
-        T_ND = (T_N4C[:,:,:4].swapaxes(1,2)@T_N4C).reshape(-1,4*T_N4C.shape[-1])
+        T_ND = (T_N4C[:,:,:4].swapaxes(1,2)@T_N4C).reshape(-1,min(4,T_N4C.shape[-1])*T_N4C.shape[-1])
         out = []
         for W_DE,norm_s_1,W_CE,norm_v_1,nbr_nm,order_nm,R_n3m,S_n1E,V_n31E in fields:
             S_NE = (T_ND@W_DE)*norm_s_1
@@ -332,6 +355,22 @@ def message_fields(T_n4C, fields, K):
     def local(T_n4C,fields,needed):
         return project(exchange_offsets(T_n4C,jnp.concatenate([jnp.ones(1,bool),needed])),fields)
     return _map_atoms(local,K,(PSpec('atom'),specs,PSpec()),[PSpec('atom')]*len(fields))(T_n4C,fields,needed)
+
+class linear_message(nn.Module):
+    @nn.compact
+    def __call__(self, T_n4W, R_n3m, nsel, nbrs_nm, order_nm, K):
+        W = T_n4W[0].shape[-1]
+        scalar_r, scalar_s, vector_r, vector_s = [linear_norm(W,norm_init=zeros_init) for _ in range(4)]
+        T_nD = [(t[:,:,None]*t[:,:,:4,None]).sum(1).reshape(-1,min(4,W)*W) for t in T_n4W]
+        S_n1W = [scalar_r(T_nD[i])[:,None] for i in nsel]
+        V_n31W = [vector_r(T_n4W[i][:,1:])[:,:,None] for i in nsel]
+        W_DW, norm_s_1 = scalar_s(T_nD[0], params_only=True)
+        W_WW, norm_v_1 = vector_s(T_n4W[0][:,1:], params_only=True)
+        fields_nY = [[(W_DW,norm_s_1,W_WW,norm_v_1,nbrs_nm[i][j] if nbrs_nm is not None else None,
+                       order_nm[i][j] if order_nm is not None else None,R_n3m[i][j],s,v)
+                      for j in range(len(T_n4W))] for i,s,v in zip(nsel,S_n1W,V_n31W)]
+        F_Ynsel = [message_fields(t,[f[j] for f in fields_nY],K) for j,t in enumerate(T_n4W)]
+        return [[F_Ynsel[j][i] for j in range(len(T_n4W))] for i in range(len(nsel))]
 
 def get_p3mlr_grid_size(box3, beta, resolution=5): # resolution=10 for better accuracy
     box3 = np.asarray(box3)
@@ -416,6 +455,7 @@ def save_dataset(target_path, labeled_data):
     print('Saved dataset with %d frames to' % N, target_path)
 
 def compress_model(model, variables, Ngrids, rmin):
+    mp_depth = model._mp_depth
     model.params['is_compressed'] = True
     nsel = [list(model.params['valid_types']).index(i) for i in model.params['nsel']] if model.params['atomic'] else None
     Y = len(model.params['sr_mean'])
@@ -423,11 +463,13 @@ def compress_model(model, variables, Ngrids, rmin):
     # prepare list of names, widths, sr_ranges (srmin and srmax) for all compressible embedding nets
     sr_range = (np.array([0.,sr(rmin,model.params['rcut'])])-np.array(model.params['sr_mean'])[:,None])/np.array(model.params['sr_std'])[:,None]
     if model.params['use_mp']:
-        names = ['embedding_net_%d' % i for i in range(Y*Z + 2*Y**2)]
-        widths = Y*Z*[model.params['embed_widths']+model.params['embedMP_widths'][:1]] + 2*Y**2*[model.params['embed_widths']]
-        sr_ranges = np.concatenate([np.repeat(sr_range[nsel] if model.params['atomic'] else sr_range, Y, axis=0),
+        centers = range(Y) if mp_depth or not model.params['atomic'] else nsel
+        first = Y*len(centers)
+        names = ['embedding_net_%d' % i for i in range(first + 2*Y**2)]
+        widths = first*[model.params['embed_widths']+model.params['embedMP_widths'][:1]] + 2*Y**2*[model.params['embed_widths']]
+        sr_ranges = np.concatenate([np.repeat(sr_range[centers], Y, axis=0),
                                     np.tile(np.repeat(sr_range, Y, axis=0),(2,1))])
-        out_linear_onlys = Y*Z*[True] + 2*Y**2*[False]
+        out_linear_onlys = first*[True] + 2*Y**2*[False]
     else:
         names = ['embedding_net_%d' % i for i in range(Y*Z)]
         widths = Y*Z * [model.params['embed_widths']]
