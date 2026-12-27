@@ -20,10 +20,18 @@ def norm_ortho_box(coord, box):
     shifted_coord = (coord - box/2) % box - box/2
     return jnp.linalg.norm(shifted_coord, axis=-1)
 
-def shift(coord, box): # shift coordinates to the parallelepiped around the origin
-    recp_33 = jnp.cross(jnp.roll(box,-1,axis=0), jnp.roll(box,-2,axis=0))
-    image = jnp.floor((coord[...,None,:]*recp_33).sum(-1)/(box[0]*recp_33[0]).sum() + .5)
-    return coord - (image[..., :,None]*box).sum(-2)
+def shift(coord, box, ortho=False):
+    """Wrap displacements, retaining the full cell derivative for mechanical observables."""
+    if ortho:
+        # Preserve the original multiply/divide order even at a half-box boundary.
+        lengths = jnp.diag(box)
+        areas = jnp.roll(lengths, -1) * jnp.roll(lengths, -2)
+        image = jnp.floor(coord * areas / (lengths[0] * areas[0]) + .5)
+    else:
+        recp_33 = jnp.cross(jnp.roll(box, -1, axis=0), jnp.roll(box, -2, axis=0))
+        image = jnp.floor((coord[..., None, :] * recp_33).sum(-1) / (box[0] * recp_33[0]).sum() + .5)
+    return coord - (image[..., :, None] * box).sum(-2)
+
 
 def sr(r, rcut): # 1/r with smooth cutoff at rcut
     t = r / rcut
@@ -203,10 +211,11 @@ class embedding_net(nn.Module):
             poly_coeff = self.variable('compress_var', 'poly_coeff').value
             Ngrids = poly_coeff.shape[0]
             delta = (srmax - srmin) / Ngrids
-            x = x[...,0] - srmin
+            values = x[..., 0]
+            x = values - srmin
             idx = (x / delta).astype(int)
             x0 = x - idx * delta
-            if MEM_CAP is not None:
+            if MEM_CAP is not None and reducer is not None:
                 Nchunks = int(poly_coeff.shape[-1] * x.nbytes / (jax.device_count() * MEM_CAP) + 1)
                 print('# Low memory mode enabled with Nchunks =', Nchunks)
                 pad = -len(idx) % Nchunks
@@ -247,23 +256,91 @@ class linear_norm(nn.Module):
         y, norm = dense(x), self.param('norm',ones_init,(1,))
         return (dense.get_variable('params','kernel'), norm) if params_only else y * norm
 
-class Neighbors(NamedTuple):
-    # Keep typed indices and cached MP connectivity together on rollback.
-    idx_nm: list
-    order_nm: list = None
+@jax.tree_util.register_pytree_node_class
+class Neighbors:
+    """Typed neighbor lists with optional pre-packed spatial flat indices for MD."""
 
-MPNeighbors = Neighbors # Compatibility with existing neighbor-state snapshots.
+    def __init__(
+        self,
+        idx_nm,
+        order_nm=None,
+        flat_idx=None,
+        spatial_perm=None,
+        spatial_inv_perm=None,
+    ):
+        self.idx_nm = idx_nm
+        self.order_nm = order_nm
+        self.flat_idx = flat_idx
+        self.spatial_perm = spatial_perm
+        self.spatial_inv_perm = spatial_inv_perm
+
+    def __iter__(self):
+        yield self.idx_nm
+        yield self.order_nm
+
+    def __len__(self):
+        return 2
+
+    def __getitem__(self, index):
+        return (self.idx_nm, self.order_nm)[index]
+
+    def _replace(self, **kwargs):
+        fields = {
+            "idx_nm": self.idx_nm,
+            "order_nm": self.order_nm,
+            "flat_idx": self.flat_idx,
+            "spatial_perm": self.spatial_perm,
+            "spatial_inv_perm": self.spatial_inv_perm,
+        }
+        fields.update(kwargs)
+        return Neighbors(**fields)
+
+    def tree_flatten(self):
+        children = (
+            self.idx_nm,
+            self.order_nm,
+            self.flat_idx,
+            self.spatial_perm,
+            self.spatial_inv_perm,
+        )
+        return children, None
+
+    @classmethod
+    def tree_unflatten(cls, aux_data, children):
+        return cls(*children)
+
+
+MPNeighbors = Neighbors  # Compatibility with existing neighbor-state snapshots.
+
 
 class MPOrder(NamedTuple):
     perm_nm: object
     peer_mask: object
 
+
 def neighbor_spec(nbrs):
-    return jax.tree.map(lambda x:MPOrder(PSpec('atom'),PSpec()) if isinstance(x,MPOrder) else PSpec('atom'),
-        nbrs,is_leaf=lambda x:isinstance(x,MPOrder))
+    if isinstance(nbrs, Neighbors):
+        leaf_fn = lambda x: MPOrder(PSpec('atom'), PSpec()) if isinstance(x, MPOrder) else PSpec('atom')
+        is_mp_leaf = lambda x: isinstance(x, MPOrder)
+        flat_spec = PSpec() if nbrs.flat_idx is not None else None
+        perm_spec = PSpec() if nbrs.spatial_perm is not None else None
+        inv_spec = PSpec() if nbrs.spatial_inv_perm is not None else None
+        return Neighbors(
+            idx_nm=jax.tree.map(leaf_fn, nbrs.idx_nm, is_leaf=is_mp_leaf),
+            order_nm=jax.tree.map(leaf_fn, nbrs.order_nm, is_leaf=is_mp_leaf),
+            flat_idx=flat_spec,
+            spatial_perm=perm_spec,
+            spatial_inv_perm=inv_spec,
+        )
+    return jax.tree.map(
+        lambda x: MPOrder(PSpec('atom'), PSpec()) if isinstance(x, MPOrder) else PSpec('atom'),
+        nbrs,
+        is_leaf=lambda x: isinstance(x, MPOrder),
+    )
+
 
 def neighbor_data(nbrs_nm):
-    return nbrs_nm if isinstance(nbrs_nm,Neighbors) else Neighbors(nbrs_nm)
+    return nbrs_nm if isinstance(nbrs_nm, Neighbors) else Neighbors(nbrs_nm)
 
 def _neighbor_indices(idx_nm, M):
     idx_l = jnp.where(idx_nm<0,idx_nm+M,idx_nm).reshape(-1)
@@ -338,56 +415,104 @@ def get_p3mlr_grid_size(box3, beta, resolution=5): # resolution=10 for better ac
     lengths = np.linalg.norm(box3, axis=1) if box3.ndim == 2 else box3
     return tuple((lengths*beta*resolution).astype(int))
 
-def get_p3mlr_fn(box3_ref, beta, M=None, resolution=5): # PPPM long range with TSC assignment
-    '''
-        Returns p3mlr_fn(coord_N3, q_N, box3) for (3,) lengths or a (3,3) row-vector
-        cell. Mesh size is fixed from box3_ref; derivatives use the runtime cell.
-    '''
+def get_p3mlr_fn(box3_ref, beta, M=None, resolution=5, *, use_cuda_ffi=False):
+    """Build PPPM long-range electrostatic energy function with TSC charge assignment.
+
+    Precomputes box-independent TSC influence factors (sinc^6 / S_k) and folded
+    rfftn conjugate-partner k-vectors once on the host. When running on a single
+    device in float32 with use_cuda_ffi=True, dispatches TSC particle-mesh
+    spreading and analytic force gathering to CUDA FFI if available; otherwise
+    uses an optimized 1D custom-VJP pure JAX implementation.
+    """
+    from . import simulation_ops
+
     if M is None:
         M = get_p3mlr_grid_size(box3_ref, beta, resolution)
-    M3 = jnp.array(M)
-    cube_idx = (jnp.stack(jnp.meshgrid(*([jnp.array([-1,0,1])]*3),indexing='ij'))).reshape(3,27)
-    MM = M3.reshape(3,1,1,1)
-    kint = jnp.stack(jnp.meshgrid(*[jnp.arange(m) for m in M], indexing='ij'))
-    kint = (kint - MM/2) % MM - MM/2  # folded integer k-indices, box-independent
-    def p3mlr_fn(coord_N3, q_N, box3): # coord in Angstrom, q in elementary charge, returns energy in eV
+    grid_shape = tuple(int(m) for m in M)
+    mx, my, mz = grid_shape
+    depth = mz // 2 + 1
+    interior_count = max(0, (mz + 1) // 2 - 1)
+
+    mm_np = np.asarray(grid_shape, dtype=np.float64).reshape(3, 1, 1, 1)
+    kint_np = np.stack(np.meshgrid(*(np.arange(m, dtype=np.float64) for m in grid_shape), indexing="ij"))
+    kint_np = (kint_np - mm_np / 2.0) % mm_np - mm_np / 2.0
+    z_np = kint_np / mm_np
+    sinz_np = np.sin(np.pi * z_np)
+    w3k_np = np.prod(np.sinc(z_np) ** 3, axis=0)
+    sk_np = np.prod(1.0 - sinz_np ** 2 + (2.0 / 15.0) * (sinz_np ** 4), axis=0) ** 2
+    influence_np = (w3k_np ** 2) / sk_np
+
+    kint_half_np = np.ascontiguousarray(kint_np[..., :depth])
+    influence_half_np = np.ascontiguousarray(influence_np[..., :depth])
+
+    if interior_count > 0:
+        neg_x = (-np.arange(mx)) % mx
+        neg_y = (-np.arange(my)) % my
+        neg_z = (-np.arange(1, 1 + interior_count)) % mz
+        kint_partner_np = np.ascontiguousarray(kint_np[np.ix_(np.arange(3), neg_x, neg_y, neg_z)])
+        influence_partner_np = np.ascontiguousarray(influence_np[np.ix_(neg_x, neg_y, neg_z)])
+    else:
+        kint_partner_np = None
+        influence_partner_np = None
+
+    operators = simulation_ops.resolve_operators(use_cuda_ffi) if jax.process_count() == 1 else simulation_ops
+    inv_four_beta_sq = 1.0 / (4.0 * float(beta) ** 2)
+    coulomb_prefactor = 14.399645 * 2.0 * np.pi
+
+    def _compute_half_kfactor(recp_33, volume, kint_arr, influence_arr):
+        kgrid = (2.0 * jnp.pi) * jnp.einsum("ij,jxyz->ixyz", recp_33, kint_arr)
+        ksquare = jnp.sum(kgrid * kgrid, axis=0)
+        nonzero = ksquare != 0
+        ksquare_safe = jnp.where(nonzero, ksquare, 1.0)
+        pref = jnp.asarray(coulomb_prefactor, dtype=recp_33.dtype) / jnp.abs(volume)
+        factor = pref * jnp.exp(-ksquare * jnp.asarray(inv_four_beta_sq, dtype=recp_33.dtype))
+        factor = factor * (influence_arr / ksquare_safe)
+        return jnp.where(nonzero, factor, 0.0)
+
+    def p3mlr_fn(coord_N3, q_N, box3):
+        dtype = jnp.result_type(coord_N3, box3)
         box_33 = jnp.diag(box3) if box3.ndim == 1 else box3
-        recp_33 = jnp.cross(jnp.roll(box_33,-1,axis=0), jnp.roll(box_33,-2,axis=0))
-        volume = (box_33[0]*recp_33[0]).sum()
-        recp_33 = recp_33.T / volume
-        kgrid = 2*jnp.pi*(recp_33[:,:,None,None,None]*kint[None]).sum(1)
-        ksquare = (kgrid ** 2).sum(0)
-        z = kint.astype(kgrid.dtype) / MM
-        sinz = jnp.sin(jnp.pi*z)
-        w3k = jnp.prod(jnp.sinc(z)**3, axis=0)
-        Sk = (jnp.prod(1 - sinz**2 + 2/15*sinz**4, axis=0))**2
-        k_nz = ksquare != 0
-        ksquare_safe = jnp.where(k_nz, ksquare, 1.)
-        kfactor = (14.399645*2*jnp.pi/jnp.abs(volume)) * jnp.exp(-ksquare/(4*beta**2)) * w3k**2/(Sk*ksquare_safe)
-        kfactor = jnp.where(k_nz, kfactor, 0.)
+        box_33 = box_33.astype(dtype)
+        recp_cross = jnp.cross(jnp.roll(box_33, -1, axis=0), jnp.roll(box_33, -2, axis=0))
+        volume = jnp.sum(box_33[0] * recp_cross[0])
+        recp_33 = recp_cross.T / volume
 
-        grid = jnp.zeros(M)
-        coord_3N = ((((coord_N3[:,:,None]*recp_33).sum(1)) % 1) * M3).T
-        center_idx_3N = jnp.rint(coord_3N).astype(int) # in [0, M3]
-        r_3N = coord_3N - center_idx_3N # lies in (-0.5, 0.5)
-        fr_33N = jnp.stack([(r_3N-0.5)**2/2,
-                            0.75 - r_3N**2,
-                            (r_3N+0.5)**2/2]) # TSC assignment
-        fr_27N = (fr_33N[:,None,None,0,:]*fr_33N[:,None,1,:]*fr_33N[:,2,:]).reshape(27,-1)
-        # flatten charge-major so a device-partitioned charge axis stays contiguous
-        all_idx = ((center_idx_3N[:,:,None] + cube_idx[:,None,:]) % M3[:,None,None]).reshape(3,-1)
-        grid = grid.at[all_idx[0],all_idx[1],all_idx[2]].add((q_N[:,None]*fr_27N.T).reshape(-1))
+        # Cast the original tables at trace time. Never retain tracers between transformations.
+        kint_half = jnp.asarray(kint_half_np, dtype=dtype)
+        influence_half = jnp.asarray(influence_half_np, dtype=dtype)
+        kfactor = _compute_half_kfactor(recp_33, volume, kint_half, influence_half)
+        if interior_count > 0:
+            kint_partner = jnp.asarray(kint_partner_np, dtype=dtype)
+            influence_partner = jnp.asarray(influence_partner_np, dtype=dtype)
+            partner = _compute_half_kfactor(recp_33, volume, kint_partner, influence_partner)
+            kfactor = kfactor.at[..., 1 : 1 + interior_count].add(partner)
 
-        skfactor = jnp.fft.fftn(grid)
-        # the following step may cause a bit speed loss under multi-gpu, but I haven't figured out why
-        E = (kfactor * (skfactor*skfactor.conj()).real).sum()
-        return E
+        frac_coord = jnp.matmul(coord_N3.astype(dtype), recp_33)
+        charges = q_N.astype(dtype)
+        if (
+            operators is not simulation_ops
+            and dtype == jnp.float32
+            and jax.device_count() == 1
+            and hasattr(operators, "p3m_tsc_spread")
+        ):
+            grid = operators.p3m_tsc_spread(frac_coord, charges, grid_shape)
+        else:
+            grid = simulation_ops.p3m_tsc_spread(frac_coord, charges, grid_shape)
+
+        skfactor = jnp.fft.rfftn(grid)
+        power_spectrum = skfactor.real * skfactor.real + skfactor.imag * skfactor.imag
+        return jnp.sum(kfactor * power_spectrum)
+
     if jax.process_count() > 1:
         # Keep the mesh local; reconcile roundoff in both energy and gradients.
         def replicated(coord_N3, q_N, box3):
-            return lax.pmean(p3mlr_fn(*[lax.pcast(a,'atom',to='varying') for a in (coord_N3,q_N,box3)]),'atom')
+            return lax.pmean(
+                p3mlr_fn(*[lax.pcast(a, 'atom', to='varying') for a in (coord_N3, q_N, box3)]),
+                'atom',
+            )
+
         replicated_fn = jax.shard_map(replicated, mesh=mesh, in_specs=PSpec(), out_specs=PSpec())
-        return lambda coord_N3,q_N,box3: replicated_fn(coord_N3,q_N,box3)
+        return lambda coord_N3, q_N, box3: replicated_fn(coord_N3, q_N, box3)
     return p3mlr_fn
 
 def save_model(path, model, variables):
@@ -399,10 +524,42 @@ def load_model(path, replicate=True):
     with open(path, 'rb') as file:
         m = pickle.load(file)
     print('# Model loaded from \'%s\'.' % path)
+    model, variables = _native_model(m['model'], m['variables'])
     if replicate:
-        return m['model'], jax.device_put(m['variables'], PSpec())
-    else:
-        return m['model'], m['variables']
+        variables = jax.device_put(variables, PSpec())
+    return model, variables
+
+
+def _native_model(model, variables):
+    """Restore native parameter names for export and older fast checkpoints."""
+    from .dpmodel import DPModel
+
+    if not isinstance(model, DPModel):
+        return model, variables
+    weights = variables['params']
+    blocked = 'embeddings' in weights
+    stacked = 'stacked_embedding_net_0' in weights
+    if blocked or stacked:
+        weights = jax.device_get(weights)
+        params = unpack_type_params(weights, nsel=model.params.get('nsel'), ntypes=model.params.get('ntypes')) if blocked else unstack_networks(weights, model.params)
+        variables = dict(variables, params=params)
+        if model.params.get('is_compressed'):
+            count = model.params['ntypes']
+            packed = jax.device_get(variables['compress_var']['packed'])
+            tables = {}
+            for group, table in enumerate(packed if blocked else (packed,)):
+                for pair in range(count ** 2):
+                    index = pair if blocked else divmod(pair, count)
+                    name = f'embedding_net_{group * count ** 2 + pair}'
+                    tables[name] = jax.tree.map(lambda values: values[index], table)
+            variables['compress_var'] = tables
+    if 'batch_types' in model.params or 'packed_table' in model.params:
+        config = dict(model.params)
+        config.pop('batch_types', None)
+        config.pop('packed_table', None)
+        model = model.clone(params=config)
+    return model, variables
+
 
 def save_dataset(target_path, labeled_data):
     os.makedirs(target_path, exist_ok=True)
@@ -458,10 +615,17 @@ def compress_model(model, variables, Ngrids, rmin):
         err0.append(net.apply(var,r[...,None]) - net.apply(newvar,r[...,None],True))
         err1.append(vmap(jacfwd(lambda r: net.apply(var,r[...,None]) - net.apply(newvar,r[...,None],True)))(r))
         err2.append(vmap(jacfwd(jacfwd(lambda r: net.apply(var,r[...,None]) - net.apply(newvar,r[...,None],True))))(r))
-    err0, err1, err2 = jnp.concatenate(err0,axis=None), jnp.concatenate(err1,axis=None), jnp.concatenate(err2,axis=None)
+        # Keep scalar diagnostics per network instead of retaining all sampled derivatives.
+        for errors in (err0, err1, err2):
+            values = errors.pop()
+            errors.append((values.sum(), values.max(), values.size))
+    def summarize(errors):
+        totals, maxima, sizes = zip(*errors)
+        return float(jnp.sum(jnp.stack(totals)) / sum(sizes)), float(jnp.max(jnp.stack(maxima)))
+    means, maxima = zip(*(summarize(errors) for errors in (err0, err1, err2)))
     print('# Model Compressed: %d embedding nets, %d intervals' % (len(names), Ngrids))
     print('# Compression (0,1,2)-order error: Mean = (%.1e,%.1e,%.1e), Max = (%.1e,%.1e,%.1e)'
-            % (err0.mean(), err1.mean(), err2.mean(), err0.max(), err1.max(), err2.max()))
+            % (means + maxima))
     return model, variables
 
 def periodic_replicate(n_copy, coord, box, type_idx=None, force=None, velocity=None):
@@ -519,9 +683,9 @@ def reorder_by_device(coord, type_idx, K=None):
     return jax.lax.with_sharding_constraint(coord, PSpec())
 
 
-def _neighbor_mask(coord, box, type_idx, rcut):
+def _neighbor_mask(coord, box, type_idx, rcut, ortho=False):
     coord = reorder_by_device(coord, type_idx, K=1)
-    x_NM3 = shift(coord[None] - coord[:,None], box)
+    x_NM3 = shift(coord[None] - coord[:,None], box, ortho)
     return ((x_NM3**2).sum(-1) < rcut**2) & ~jnp.eye(len(coord), dtype=bool)
 
 
@@ -541,12 +705,26 @@ def get_neighbor_list(coord, box, type_idx, type_count, rcut, max_nbrs):
     return [list(nbrs_m) for nbrs_m in zip(*nbrs_mn)]
 
 
-@partial(jax.jit, static_argnums=(2,3,4))
-def get_max_nbrs(coord, box, type_idx, type_count, rcut):
+@partial(jax.jit, static_argnums=(2,3,4,5,6))
+def get_max_nbrs(coord, box, type_idx, type_count, rcut, ortho=False, images=()):
+    """Bound per-species neighbor counts, optionally counting periodic copies."""
     coord, box = jnp.asarray(coord), jnp.asarray(box)
     type_split = np.cumsum((0,) + tuple(type_count))
     def body(i, max_nbrs):
-        mask_NM = _neighbor_mask(coord[i], box[i], type_idx, rcut)
+        if images:
+            # Visit one image at a time to keep the working array quadratic in atoms.
+            positions = reorder_by_device(coord[i], type_idx, K=1)
+            delta = shift(positions[None] - positions[:, None], box[i], ortho)
+            offsets = jnp.asarray(images) @ box[i]
+
+            def add_image(index, counts):
+                distance_squared = ((delta - offsets[index]) ** 2).sum(-1)
+                return counts + (distance_squared < rcut ** 2)
+
+            initial = jnp.zeros(delta.shape[:2], dtype=jnp.int32)
+            mask_NM = lax.fori_loop(0, len(images), add_image, initial)
+        else:
+            mask_NM = _neighbor_mask(coord[i], box[i], type_idx, rcut, ortho)
         n = jnp.array([mask_NM[:,type_split[j]:type_split[j+1]].sum(1).max()
                        for j in range(len(type_count))])
         return jnp.maximum(max_nbrs, n)
@@ -609,3 +787,583 @@ def get_mask_by_device(type_count, sharded=True, K=None):
             axis=1).reshape(-1)
     # Keep static closure constants on the host in multi-process JAX.
     return jax.lax.with_sharding_constraint(mask, PSpec('atom')) if sharded else mask
+
+
+def _pad_to(array, axis, size):
+    """Zero-pad `array` along `axis` up to `size`."""
+    pad = [(0, 0)] * array.ndim
+    pad[axis] = (0, size - array.shape[axis])
+    return jnp.pad(array, pad)
+
+
+class stacked_embedding_net(nn.Module):
+    """All (center type i, neighbor type j) embedding nets evaluated as one batched network (non-compressed path).
+
+    Inputs are padded to a common (N_max, M_max) so that the Y*Y small MLPs become one einsum per layer.
+    Parameters carry two leading batch axes (A centers, B neighbor types).
+    """
+    widths: tuple
+    @nn.compact
+    def __call__(self, sr_abnm, R_abnxm):
+        A, B = sr_abnm.shape[:2]
+        init_k = nn.initializers.he_normal(in_axis=-2, out_axis=-1, batch_axis=(0, 1))
+        x = sr_abnm[..., None]
+        for i, width in enumerate(self.widths):
+            if i:
+                x = lax.optimization_barrier(x)
+            fan_in = 1 if i == 0 else self.widths[i-1]
+            kernel = self.param('kernel_%d' % i, init_k, (A, B, fan_in, width))
+            bias = self.param('bias_%d' % i, std_init, (A, B, width))
+            y = jnp.einsum('abnmc,abcd->abnmd', x, kernel) + bias[:, :, None, None, :]
+            if i == 0:
+                x = nn.tanh(y)
+            else:
+                Z = width / self.widths[i-1]
+                assert Z.is_integer()
+                x = nn.tanh(y) + jnp.repeat(x, int(Z), axis=-1)
+        # reduce over neighbor type b and neighbor index m
+        return jnp.einsum('abnxm,abnmw->anxw', R_abnxm, x)
+
+
+def batched_descriptor(module, sr_nm, R_nm, nsel, widths):
+    """Pad per-pair arrays to dense stacks, run the stacked embedding net, and return T of shape (sum N_i, X, W).
+
+    sr_nm[i][j]: (N_i, M_j); R_nm[a][j]: (N_i, X, M_j) for a-th selected center type.
+    """
+    n_sizes = [R_nm[a][0].shape[0] for a in range(len(R_nm))]
+    m_sizes = [r.shape[-1] for r in R_nm[0]]
+    n_max, m_max = max(n_sizes), max(m_sizes)
+    sr_stack, R_stack = [], []
+    for a, i in enumerate(nsel):
+        sr_stack.append(jnp.stack([_pad_to(_pad_to(s, 1, m_max), 0, n_max) for s in sr_nm[i]]))
+        R_stack.append(jnp.stack([_pad_to(_pad_to(r, 2, m_max), 0, n_max) for r in R_nm[a]]))
+    sr_abnm, R_abnxm = jnp.stack(sr_stack), jnp.stack(R_stack)
+    T_anxw = stacked_embedding_net(tuple(widths))(sr_abnm, R_abnxm)
+    return jnp.concatenate([T_anxw[a, :n_sizes[a]] for a in range(len(n_sizes))], axis=0)
+
+
+class stacked_fitting_net(nn.Module):
+    """One fitting net per atom type evaluated as a single batched network; returns a list of (N_t, 1)."""
+    widths: tuple
+    @nn.compact
+    def __call__(self, G_list):
+        sizes = [g.shape[0] for g in G_list]
+        n_max, A = max(sizes), len(G_list)
+        x = jnp.stack([_pad_to(g, 0, n_max) for g in G_list])
+        init_k = nn.initializers.variance_scaling(0.5, "fan_avg", "truncated_normal", in_axis=-2, out_axis=-1, batch_axis=(0,))
+        for i, width in enumerate(self.widths):
+            x_prev = x
+            kernel = self.param('kernel_%d' % i, init_k, (A, x.shape[-1], width))
+            bias = self.param('bias_%d' % i, std_init, (A, width))
+            x = nn.tanh(jnp.einsum('anc,acd->and', x, kernel) + bias[:, None, :])
+            if i > 0 and width == self.widths[i-1]:
+                dt = self.param('dt%d' % i, fit_dt_init, (A, width))
+                x = x * dt[:, None, :] + x_prev
+        initializer = nn.initializers.lecun_normal(in_axis=-2, out_axis=-1, batch_axis=(0,))
+        kernel = self.param('kernel_out', initializer, (A, x.shape[-1], 1))
+        bias = self.param('bias_out', zeros_init, (A, 1))
+        y = jnp.einsum('anc,acd->and', x, kernel) + bias[:, None, :]
+        return [y[a, :sizes[a]] for a in range(A)]
+
+
+def packed_pairs(coord, box, counts, cutoff, capacities, neighbors=None, return_slots=False, atom_mask=None):
+    """Return displacements and radii with axes (center type, neighbor type, center, slot).
+
+    Coordinates in angstrom must be type sorted. Only single-image cells are supported.
+    Invalid local neighbor indices and padded centers contribute zero.
+    """
+    counts = np.asarray(counts)
+    offsets = np.cumsum(counts) - counts
+    local = np.arange(max(counts))
+    valid = local < counts[:, None]
+    indices = np.where(valid, offsets[:, None] + local, 0)
+    if atom_mask is not None:
+        valid = jnp.asarray(valid) & atom_mask[indices]
+    centers = coord[indices]
+    if neighbors is None and capacities is None:
+        targets = centers[None, :, None]
+        active = valid[None, :, None, :]
+    else:
+        width = max(capacities)
+        if neighbors is None:
+            delta = shift(coord[None] - coord[:, None], box)
+            mask = ((delta ** 2).sum(-1) < cutoff ** 2) & ~jnp.eye(len(coord), dtype=bool)
+            slots = jnp.arange(len(local), dtype=jnp.int32)
+            sentinel = jnp.asarray(counts, dtype=jnp.int32)[:, None]
+            choices = jnp.where(mask[:, indices] & valid, slots, sentinel)
+            if width > len(local):
+                choices = jnp.pad(choices, ((0, 0), (0, 0), (0, width - len(local))), constant_values=len(local))
+            nearest = -lax.top_k(-choices, width)[0]
+            neighbors = nearest[indices].transpose(0, 2, 1, 3)
+        active = neighbors < counts[None, :, None, None]
+        active &= np.arange(width) < np.asarray(capacities)[None, :, None, None]
+        targets = coord[jnp.where(active, neighbors + offsets[None, :, None, None], 0)]
+    active = active & valid[:, None, :, None]
+    delta = shift(targets - centers[:, None, :, None], box)
+    delta = jnp.where(active[..., None], delta, 0)
+    radius = jnp.linalg.norm(jnp.where(jnp.abs(delta) > 1e-15, delta, 1e-15), axis=-1)
+    radius = jnp.where(active, radius, 0)
+    if return_slots:
+        return delta, radius, neighbors
+    return delta, radius
+
+
+def packed_descriptor(coord, box, counts, params, capacities, neighbors):
+    """Evaluate single-image geometry and embedding without tracing a separate graph per pair."""
+    if neighbors is not None:
+        capacities = tuple(entry.shape[1] for entry in neighbors[0])
+        neighbors = jnp.stack([
+            jnp.stack([jnp.pad(entry, ((0, max(counts) - len(entry)), (0, max(capacities) - entry.shape[1])),
+                               constant_values=int(counts[j])) for j, entry in enumerate(row)])
+            for row in neighbors
+        ])
+    delta, radius = packed_pairs(coord, box, counts, params['rcut'], capacities, neighbors)
+    radial = sr(radius, params['rcut'])
+    mean = jnp.asarray(params['sr_mean'])[:, None, None, None]
+    scale = jnp.asarray(params['sr_std'])[:, None, None, None]
+    directions = delta / (radius[..., None] + 1e-16)
+    directions = directions.swapaxes(-1, -2)
+    environment = jax.vmap(jax.vmap(environment_matrix, in_axes=(0, 0, None)), in_axes=(0, 0, None))
+    matrix = environment(radial / scale, directions, params['use_2nd'])
+    features = stacked_embedding_net(tuple(params['embed_widths']))((radial - mean) / scale, matrix)
+    return jnp.concatenate([features[i, :size] for i, size in enumerate(counts)])
+
+
+def unstack_networks(parameters, params):
+    """Restore the original module layout for the native polynomial compressor."""
+    result = {name: value for name, value in parameters.items() if not name.startswith('stacked_')}
+    count = len(params['sr_mean'])
+    for kind in ('embedding', 'fitting'):
+        source = parameters['stacked_' + kind + '_net_0']
+        embedding = kind == 'embedding'
+        layers = len(params['embed_widths' if embedding else 'fit_widths'])
+        for index in range(count ** 2 if embedding else count):
+            position = divmod(index, count) if embedding else index
+            module = {}
+            for layer in range(layers if embedding else layers + 1):
+                suffix = str(layer) if layer < layers else 'out'
+                module[f'Dense_{layer}'] = {
+                    key: source[f'{key}_{suffix}'][position] for key in ('kernel', 'bias')
+                }
+                if f'dt{layer}' in source:
+                    module[f'dt{layer}'] = source[f'dt{layer}'][position]
+            result[f'{kind}_net_{index}'] = module
+    return result
+
+
+
+def stack_modules(params, prefix, start, count, stride=1):
+    """Stack independently initialized Flax modules in center-major pair order."""
+    modules = [params[f"{prefix}_{start + stride * index}"] for index in range(count)]
+    return jax.tree.map(lambda *items: jnp.stack(items), *modules)
+
+
+def pack_type_params(native, count, mp, *, atomic=False, nsel=None):
+    """Preserve native module numbering for energy, dplr, and selected-center atomic models."""
+    if not atomic:
+        pairs = count ** 2
+        result = {
+            "Tbias": native["Tbias"],
+            "fitting_net_blocks": stack_modules(native, "fitting_net", 0, count),
+            "embeddings": tuple(
+                stack_modules(native, "embedding_net", group * pairs, pairs)
+                for group in range(4 if mp else 1)
+            ),
+        }
+        if mp:
+            result["projections"] = tuple(
+                stack_modules(native, "linear_norm", offset, pairs, 4)
+                for offset in range(4)
+            )
+        return result
+
+    sel_list = [int(t) for t in (nsel if nsel is not None else range(count))]
+    n_sel = len(sel_list)
+    sel_pairs = n_sel * count
+    all_pairs = count ** 2
+    if not mp:
+        return {
+            "Tbias": native["Tbias"],
+            "fitting_net_blocks": stack_modules(native, "fitting_net", 0, n_sel),
+            "embeddings": (stack_modules(native, "embedding_net", 0, sel_pairs),),
+        }
+
+    group_specs = (
+        (0, sel_pairs),
+        (sel_pairs, all_pairs),
+        (sel_pairs + all_pairs, all_pairs),
+        (sel_pairs + 2 * all_pairs, sel_pairs),
+    )
+    result = {
+        "Tbias": native["Tbias"],
+        "fitting_net_blocks": stack_modules(native, "fitting_net", 0, n_sel),
+        "embeddings": tuple(
+            stack_modules(native, "embedding_net", start, length)
+            for start, length in group_specs
+        ),
+        "projections": tuple(
+            stack_modules(native, "linear_norm", offset, sel_pairs, 4)
+            for offset in range(4)
+        ),
+    }
+    layer_norm_keys = sorted(
+        (key for key in native if key.startswith("layer_norm_")),
+        key=lambda k: tuple(int(part) for part in k.split("_")[2:]),
+    )
+    if layer_norm_keys:
+        result["atomic_layer_norms"] = jnp.stack([native[k] for k in layer_norm_keys])
+    return result
+
+
+def unpack_type_params(weights, *, nsel=None, ntypes=None):
+    """Restore native Flax keys for compression and independent reference checks."""
+    native = {"Tbias": weights["Tbias"]}
+
+    def restore(group, prefix, start=0, stride=1):
+        for index in range(len(jax.tree.leaves(group)[0])):
+            native[f"{prefix}_{start + stride * index}"] = jax.tree.map(lambda values: values[index], group)
+
+    restore(weights["fitting_net_blocks"], "fitting_net")
+    for group in weights["embeddings"]:
+        restore(group, "embedding_net", sum(key.startswith("embedding_net_") for key in native))
+    for offset, group in enumerate(weights.get("projections", ())):
+        restore(group, "linear_norm", offset, 4)
+    if "atomic_layer_norms" in weights and nsel is not None and ntypes is not None:
+        norms = weights["atomic_layer_norms"]
+        cursor = 0
+        for sel_i in nsel:
+            for nbr_j in range(int(ntypes)):
+                native[f"layer_norm_{int(sel_i)}_{nbr_j}"] = norms[cursor]
+                cursor += 1
+    return native
+
+
+def selected_type_blocks(types, nsel, valid_types, block_size, sel_blocks=None, all_blocks=None, padded_sel_atoms=None):
+    """Build selected-center blocks and full target-species blocks for atomic models.
+
+    Only atoms whose species is in ``nsel`` populate center blocks, eliminating
+    unselected center rows (e.g. 2/3 of atoms for Oxygen-only Deep Wannier in water),
+    while all active species remain available in the target neighbor table with
+    per-species capacities.
+    """
+    types_np = np.asarray(types, dtype=np.int32)
+    valid_types_np = np.asarray(valid_types, dtype=np.int32)
+    valid_pos_lut = np.full(int(valid_types_np.max()) + 1 if len(valid_types_np) else 1, -1, dtype=np.int32)
+    valid_pos_lut[valid_types_np] = np.arange(len(valid_types_np), dtype=np.int32)
+
+    # Full target pool across all active species present in types_np.
+    target_indices, target_valid, active, target_species, target_starts, n_real_atoms = type_blocks(
+        types_np, block_size, all_blocks
+    )
+
+    nsel_list = [int(t) for t in nsel]
+    sel_active_entries = []
+    for z_idx, raw_t in enumerate(nsel_list):
+        atom_ids = np.flatnonzero(types_np == raw_t).astype(np.int32)
+        if len(atom_ids) > 0:
+            sel_active_entries.append((z_idx, raw_t, int(valid_pos_lut[raw_t]), atom_ids))
+
+    sel_lengths = [(len(entry[3]) + block_size - 1) // block_size for entry in sel_active_entries]
+    sel_starts = np.cumsum([0] + sel_lengths[:-1], dtype=np.int32) if sel_lengths else np.zeros((0,), dtype=np.int32)
+    total_sel_blocks = int(sum(sel_lengths)) if sel_blocks is None else int(sel_blocks)
+    total_sel_blocks = max(1, total_sel_blocks)
+
+    sel_indices = np.zeros((total_sel_blocks, block_size), dtype=np.int32)
+    sel_mask = np.zeros((total_sel_blocks, block_size), dtype=bool)
+    sel_z_idx = np.zeros((total_sel_blocks,), dtype=np.int32)
+    sel_raw_type = np.zeros((total_sel_blocks,), dtype=np.int32)
+    sel_valid_pos = np.zeros((total_sel_blocks,), dtype=np.int32)
+
+    # Map each raw nsel-typed atom to its slot inside (total_sel_blocks * block_size).
+    atom_to_sel_slot = np.full(len(types_np), 0, dtype=np.int32)
+    for (z_idx, raw_t, v_pos, atom_ids), start_blk, length_blk in zip(sel_active_entries, sel_starts, sel_lengths):
+        sel_z_idx[start_blk : start_blk + length_blk] = z_idx
+        sel_raw_type[start_blk : start_blk + length_blk] = raw_t
+        sel_valid_pos[start_blk : start_blk + length_blk] = v_pos
+        count_t = len(atom_ids)
+        sel_indices[start_blk:].reshape(-1)[:count_t] = atom_ids
+        sel_mask[start_blk:].reshape(-1)[:count_t] = True
+        slot_base = int(start_blk) * block_size
+        atom_to_sel_slot[atom_ids] = np.arange(slot_base, slot_base + count_t, dtype=np.int32)
+
+    raw_nsel_atoms = np.flatnonzero(np.isin(types_np, np.asarray(nsel_list, dtype=np.int32))).astype(np.int32)
+    real_sel_count = int(len(raw_nsel_atoms))
+    out_len = real_sel_count if padded_sel_atoms is None else int(padded_sel_atoms)
+    out_gather_idx = np.zeros((max(1, out_len),), dtype=np.int32)
+    out_valid_mask = np.zeros((max(1, out_len),), dtype=bool)
+    if real_sel_count > 0:
+        out_gather_idx[:real_sel_count] = atom_to_sel_slot[raw_nsel_atoms]
+        out_valid_mask[:real_sel_count] = True
+
+    return (
+        sel_indices,
+        sel_mask,
+        active,
+        sel_z_idx,
+        sel_raw_type,
+        sel_valid_pos,
+        target_indices,
+        target_valid,
+        target_species,
+        target_starts,
+        out_gather_idx,
+        out_valid_mask,
+        np.int32(max(1, real_sel_count)),
+        n_real_atoms,
+    )
+
+
+def type_blocks(types, block_size, blocks=None):
+    """Map type-sorted center blocks to the original atom order, keeping padding masked."""
+    types = np.asarray(types)
+    active, counts = np.unique(types, return_counts=True)
+    lengths = (counts + block_size - 1) // block_size
+    starts = np.cumsum(lengths) - lengths
+    blocks = int(lengths.sum()) if blocks is None else blocks
+    indices = np.zeros((blocks, block_size), np.int32)
+    mask = np.zeros_like(indices, bool)
+    species = np.zeros(blocks, np.int32)
+    for index, (kind, start, length, count) in enumerate(zip(active, starts, lengths, counts)):
+        species[start:start + length] = index
+        indices[start:].reshape(-1)[:count] = np.flatnonzero(types == kind)
+        mask[start:].reshape(-1)[:count] = True
+    return (indices, mask, active.astype(np.int32), species, (starts * block_size).astype(np.int32),
+            np.int32(len(types)))
+
+
+def block_relative_coord(coord, box, runtime, lattice, width, external, cutoff, tile_counts=()):
+    """Return blocked displacements and global target slots, retaining native image selection."""
+    indices, valid, active, species, starts, _ = runtime
+    centers = coord[indices]
+    blocks, size = indices.shape
+    flat = centers.reshape(-1, 3)
+    if external is None:
+        slots = jnp.arange(len(flat), dtype=jnp.int32)
+        target_type = jnp.repeat(species, size)
+        if width:
+            displacement = shift(flat[None] - flat[:, None], box, lattice.get("ortho", False))
+            nearby = (displacement ** 2).sum(-1) < cutoff ** 2
+            # A periodic copy of the center may be a real neighbor in very small cells.
+            if len(lattice.get("lattice_cand", ())) <= 1:
+                nearby &= ~jnp.eye(len(flat), dtype=bool)
+            else:
+                self_image = jnp.any((box ** 2).sum(-1) < cutoff ** 2)
+                nearby &= self_image | ~jnp.eye(len(flat), dtype=bool)
+            # The target array is already type sorted. Select neighbors once per center
+            # and use prefix counts at the type boundaries to recover each local list.
+            nearby &= valid.ravel()[None, :]
+            tile_size = width // max(tile_counts) if tile_counts else width
+            counts = tile_counts or (1,) * len(active)
+            kinds = np.repeat(np.arange(len(active)), counts)
+            offsets = np.concatenate([np.arange(count * tile_size) for count in counts])
+            capacity = min(len(flat), len(offsets))
+            choices = jnp.where(nearby, slots, len(flat))
+            ordered = -lax.top_k(-choices, capacity)[0]
+            prefix = jnp.cumsum(nearby, axis=1, dtype=jnp.int32) - nearby
+            rank = prefix[:, starts[kinds]]
+            rank = rank[:, :, None] + offsets.reshape(len(kinds), tile_size).astype(np.int32)
+            targets = jnp.take_along_axis(ordered, rank.reshape(len(flat), -1), axis=1,
+                                          mode='fill', fill_value=len(flat))
+            targets = targets.reshape(blocks, size, len(kinds), tile_size).transpose(0, 2, 1, 3)
+            same_type = target_type[targets] == kinds[None, :, None, None]
+            targets = jnp.where(same_type, targets, len(flat))
+        else:
+            # Static dense evaluation outside the pre-scanned training dataset.
+            eligible = (target_type == jnp.arange(len(active))[:, None]) & valid.ravel()
+            local = jnp.arange(lattice["dense_width"])
+            targets = starts[:, None] + local
+            targets = jnp.where((targets < len(flat)) & eligible[jnp.arange(len(active))[:, None], targets], targets, len(flat))
+            targets = jnp.broadcast_to(targets[None, :, None], (blocks, len(active), size, len(local)))
+    else:
+        targets = external
+    keep = (targets < len(flat)) & valid[:, None, :, None]
+    targets = jnp.where(keep, targets, 0)
+    delta = shift(flat[targets] - centers[:, None, :, None], box, lattice.get("ortho", False))
+    candidates = lattice.get("lattice_cand", ())
+    if len(candidates) > 1:
+        images = delta[..., None, :] - jnp.asarray(candidates) @ box
+        limit = lattice["lattice_max"]
+        if limit < len(candidates):
+            distance = block_distance(images)
+            order = jnp.argpartition(distance, limit, axis=-1)[..., :limit]
+            images = jnp.take_along_axis(images, order[..., None], axis=-2)
+        delta = images.reshape(*targets.shape[:-1], -1, 3)
+        keep = jnp.repeat(keep, limit, axis=-1)
+        targets = jnp.repeat(targets, limit, axis=-1)
+    delta = jnp.where(keep[..., None], delta, 0)
+    return delta, jnp.where(keep, block_distance(delta), 0), targets
+
+
+def block_distance(delta):
+    """Use the native coordinate floor before taking the Euclidean norm."""
+    return jnp.linalg.norm(jnp.where(jnp.abs(delta) > 1e-15, delta, 1e-15), axis=-1)
+
+
+def block_neighbor_list(neighbors, runtime, counts, images, tile):
+    """Pack only required MD columns, preserving per-type order and repeated image slots."""
+    indices, _, active, _, starts, _ = runtime
+    widths = [max(neighbors[i][j].shape[1] // images for i in active) for j in active]
+    widths = [width + (-width % tile) for width in widths]
+    if not sum(widths):
+        widths[0] = tile
+    rows = []
+    for i in active:
+        columns = []
+        for column, j in enumerate(active):
+            # MD already repeats each target once per retained image. Geometry expands them once.
+            local = neighbors[i][j][:, ::images]
+            converted = jnp.where(local < counts[j], local + starts[column], indices.size)
+            padding = ((0, -counts[i] % indices.shape[1]), (0, widths[column] - local.shape[1]))
+            columns.append(jnp.pad(converted, padding, constant_values=indices.size))
+        rows.append(jnp.concatenate(columns, axis=1))
+    kinds = np.repeat(np.arange(len(active)), widths)
+    slots = jnp.concatenate(rows).reshape(*indices.shape, -1, tile).transpose(0, 2, 1, 3)
+    return slots, kinds[::tile]
+
+
+def compact_neighbor_columns(radius, cutoff, counts, limits, output_width=None):
+    """Return stable per-type neighbor columns and whether every in-cutoff edge fits.
+
+    Counts and limits are in input and output tiles, respectively. A training
+    input tile can include multiple images. Prefix differences give local ranks
+    without sorting each species or dropping edges when a type is over capacity.
+    """
+    blocks, tiles, size, width = radius.shape
+    distances = radius.transpose(0, 2, 1, 3).reshape(blocks * size, tiles * width)
+    valid = (distances > 1e-14) & (distances < cutoff)
+    boundaries = np.cumsum(np.r_[0, counts]) * width
+    output_width = output_width or width
+    offsets = np.cumsum(np.r_[0, limits]) * output_width
+    kinds = np.repeat(np.arange(len(counts)), counts * width)
+    prefix = jnp.pad(jnp.cumsum(valid, axis=1, dtype=jnp.int32), ((0, 0), (1, 0)))
+    totals = jnp.diff(prefix[:, boundaries], axis=1)
+    fits = jnp.all(totals <= limits * output_width)
+    rank = prefix[:, :-1] - prefix[:, boundaries[kinds]] + offsets[kinds]
+    destination = jnp.where(valid, rank, offsets[-1])
+    compact = jnp.full((blocks * size, offsets[-1]), tiles * width, dtype=jnp.int32)
+    rows = jnp.arange(blocks * size)[:, None]
+    compact = compact.at[rows, destination].set(jnp.arange(tiles * width, dtype=jnp.int32), mode="drop")
+    return compact.reshape(blocks, size, -1, output_width).transpose(0, 2, 1, 3), fits
+
+
+def selected_block_relative_coord(coord, box, runtime, lattice, width, external, cutoff, tile_counts=()):
+    """Compute blocked displacements from selected center blocks (nsel) to all active target species."""
+    (
+        sel_indices,
+        sel_valid,
+        active,
+        _sel_z_idx,
+        _sel_raw_type,
+        _sel_valid_pos,
+        target_indices,
+        target_valid,
+        target_species,
+        target_starts,
+        _out_gather_idx,
+        _out_valid_mask,
+        _real_sel_count,
+        _n_real_atoms,
+    ) = runtime
+    centers = coord[sel_indices]
+    sel_blocks, size = sel_indices.shape
+    flat_targets = coord[target_indices].reshape(-1, 3)
+    n_flat = len(flat_targets)
+    if external is None:
+        slots = jnp.arange(n_flat, dtype=jnp.int32)
+        target_type = jnp.repeat(target_species, size)
+        if width:
+            flat_centers = centers.reshape(-1, 3)
+            displacement = shift(flat_targets[None] - flat_centers[:, None], box, lattice.get("ortho", False))
+            nearby = (displacement ** 2).sum(-1) < cutoff ** 2
+            same_atom = sel_indices.reshape(-1)[:, None] == target_indices.reshape(-1)[None, :]
+            if len(lattice.get("lattice_cand", ())) <= 1:
+                nearby &= ~same_atom
+            else:
+                self_image = jnp.any((box ** 2).sum(-1) < cutoff ** 2)
+                nearby &= self_image | ~same_atom
+            nearby &= target_valid.ravel()[None, :] & sel_valid.ravel()[:, None]
+            tile_size = width // max(tile_counts) if tile_counts else width
+            counts = tile_counts or (1,) * len(active)
+            kinds = np.repeat(np.arange(len(active)), counts)
+            offsets = np.concatenate([np.arange(count * tile_size) for count in counts])
+            capacity = min(n_flat, len(offsets))
+            choices = jnp.where(nearby, slots, n_flat)
+            ordered = -lax.top_k(-choices, capacity)[0]
+            prefix = jnp.cumsum(nearby, axis=1, dtype=jnp.int32) - nearby
+            rank = prefix[:, target_starts[kinds]]
+            rank = rank[:, :, None] + offsets.reshape(len(kinds), tile_size).astype(np.int32)
+            targets = jnp.take_along_axis(
+                ordered, rank.reshape(len(flat_centers), -1), axis=1, mode="fill", fill_value=n_flat
+            )
+            targets = targets.reshape(sel_blocks, size, len(kinds), tile_size).transpose(0, 2, 1, 3)
+            same_type = target_type[targets] == kinds[None, :, None, None]
+            targets = jnp.where(same_type, targets, n_flat)
+        else:
+            eligible = (target_type == jnp.arange(len(active))[:, None]) & target_valid.ravel()
+            local = jnp.arange(lattice["dense_width"])
+            targets = target_starts[:, None] + local
+            targets = jnp.where(
+                (targets < n_flat) & eligible[jnp.arange(len(active))[:, None], targets],
+                targets,
+                n_flat,
+            )
+            targets = jnp.broadcast_to(targets[None, :, None], (sel_blocks, len(active), size, len(local)))
+    else:
+        targets = external
+    keep = (targets < n_flat) & sel_valid[:, None, :, None]
+    targets = jnp.where(keep, targets, 0)
+    delta = shift(flat_targets[targets] - centers[:, None, :, None], box, lattice.get("ortho", False))
+    candidates = lattice.get("lattice_cand", ())
+    if len(candidates) > 1:
+        images = delta[..., None, :] - jnp.asarray(candidates) @ box
+        limit = lattice["lattice_max"]
+        if limit < len(candidates):
+            distance = block_distance(images)
+            order = jnp.argpartition(distance, limit, axis=-1)[..., :limit]
+            images = jnp.take_along_axis(images, order[..., None], axis=-2)
+        delta = images.reshape(*targets.shape[:-1], -1, 3)
+        keep = jnp.repeat(keep, limit, axis=-1)
+        targets = jnp.repeat(targets, limit, axis=-1)
+    delta = jnp.where(keep[..., None], delta, 0)
+    return delta, jnp.where(keep, block_distance(delta), 0), targets
+
+
+def selected_block_neighbor_list(neighbors, runtime, counts, nsel, images, tile):
+    """Pack external MD neighbor lists for selected center species only."""
+    (
+        sel_indices,
+        _sel_valid,
+        active,
+        _sel_z_idx,
+        _sel_raw_type,
+        _sel_valid_pos,
+        target_indices,
+        _target_valid,
+        _target_species,
+        target_starts,
+        *_rest,
+    ) = runtime
+    sel_active = [int(t) for t in nsel if int(t) in set(int(a) for a in active)]
+    if not sel_active:
+        widths = [tile] + [0] * (len(active) - 1)
+        kinds = np.repeat(np.arange(len(active)), widths)
+        empty = jnp.full((sel_indices.shape[0], sum(widths) // tile, sel_indices.shape[1], tile), target_indices.size, dtype=jnp.int32)
+        return empty, kinds[::tile]
+
+    widths = [max(neighbors[i][j].shape[1] // images for i in sel_active) for j in active]
+    widths = [width + (-width % tile) for width in widths]
+    if not sum(widths):
+        widths[0] = tile
+    rows = []
+    block_size = sel_indices.shape[1]
+    for i in sel_active:
+        columns = []
+        for column, j in enumerate(active):
+            local = neighbors[i][j][:, ::images]
+            converted = jnp.where(local < counts[j], local + target_starts[column], target_indices.size)
+            padding = ((0, -counts[i] % block_size), (0, widths[column] - local.shape[1]))
+            columns.append(jnp.pad(converted, padding, constant_values=target_indices.size))
+        rows.append(jnp.concatenate(columns, axis=1))
+    kinds = np.repeat(np.arange(len(active)), widths)
+    slots = jnp.concatenate(rows).reshape(*sel_indices.shape, -1, tile).transpose(0, 2, 1, 3)
+    return slots, kinds[::tile]

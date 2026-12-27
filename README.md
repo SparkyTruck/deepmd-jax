@@ -1,287 +1,174 @@
-# DeepMD-jax
+# DeepMD-JAX Accelerated
 
-Welcome to **DeepMD-jax v0.2.1**!
+This branch speeds up training and molecular dynamics (MD) in [DeepMD-JAX](https://github.com/SparkyTruck/deepmd-jax). Existing Python scripts use automatic selection by default.
 
-<p align="center">
-  <b>Fast, hackable neural-network force fields and molecular dynamics in JAX.</b>
-</p>
+## What improves
 
-> 🧪 **Lean and research-hackable.** All Python. Both the *neural networks* and the *MD engine*. Customize your own routines.
->
-> ⚡ **Blistering throughput.** A default DeepMD-jax-implemented [Deep Potential](https://doi.org/10.1103/PhysRevLett.120.143001) model benchmarks at **3 million MD steps/day** for a **100k-atom** liquid-water system on a single **A100 GPU** — all without giving up source-level control.
-
-DeepMD-jax is separate from [DeepMD-kit](https://github.com/deepmodeling/deepmd-kit).
-
-## Supported Features
-
-- **Deep Potential (DP)**: Fast energy and force predictions for molecular dynamics and materials simulation.
-- **Enhanced Accuracy** — optional [DP-MP](https://pubs.rsc.org/en/content/articlehtml/2024/cp/d4cp01483a) message-passing architecture for enhanced accuracy.
-- **Atom-wise vector/tensor** prediction — [Deep Wannier](https://doi.org/10.1103/PhysRevB.102.041121)-style models for atom-wise observables such as dipoles/Wannier centers and polarizability tensors.
-- **Long-range electrostatics** — [DPLR](https://doi.org/10.1063/5.0083669)-style explicit long-range Coulomb interactions for systems where short-range models are not enough.
-- **Hybrid ab initio + empirical training** — Empirical-observable training ([article](https://arxiv.org/abs/2511.14352)).
-- Built-in **MD and PIMD** engine — end-to-end `NVE`, `NVT`, `NVT_langevin`, and `NPT` workflows, including NVT/NPT path-integral MD, implemented in JAX with inspiration from [jax-md](https://github.com/jax-md/jax-md).
-- **Multi-GPU and distributed** simulation support — automatic multi-GPU MD, no manual configuration.
+- **Training.** Batching operations across element pairs can reduce compilation time and the cost of each training step.
+- **Molecular dynamics.** Combining descriptor calculations reduces memory traffic and can shorten each MD step, even when trajectory output is infrequent.
+- **Message passing (MP).** Models with MP can benefit especially from fusion because fewer intermediate arrays need to be stored and read back at each step. This can improve simulation speed and reduce peak memory use.
+- **Frequent trajectory output.** Transferring frames while the previous batch is written reduces time spent waiting for I/O.
 
 ## Installation
-```
-git clone https://github.com/SparkyTruck/deepmd-jax.git
-cd deepmd-jax
-pip install -e .
-```
 
-## Hardware Requirements
-
-It is recommended to have one GPU for training and one or more GPUs for simulation. For common `float32` jobs, the RTX 4090/5090 is most cost-effective.
-
-## Quick Start
-
-### Step 1: Prepare Your Dataset
-Training data can be either [DeepMD-kit format](https://docs.deepmodeling.com/projects/deepmd/en/r2/data/system.html) directories or ASE-readable extended XYZ files (`.xyz`/`.extxyz`). For energy models, extxyz frames should contain lattice/cell, species, positions, energy, and forces. Do not mix DeepMD directories and extxyz files in the same `train_data_path` list. Currently only periodic systems are supported.
-
-### Step 2: Train a Deep Potential Force Field
-
-```python
-from deepmd_jax.train import train
-
-train(
-      model_type='energy',                   # Model type
-      rcut=6.0,                              # Cutoff radius
-      save_path='model.pkl',                 # Path to save the trained model
-      train_data_path='/energy/force/data/', # Path (or a list of paths) to the training dataset
-      step=1000000,                          # Number of training steps
-)
-```
-
-The default values for the other arguments in [`train()`](https://github.com/SparkyTruck/deepmd-jax/blob/main/deepmd_jax/train.py) like learning rate, batch size, model width, etc. are usually a solid baseline. The one parameter you may want to change is `mp=True` to enable DP-MP for better accuracy.
-
-### Step 3: Perform a Simulation
-
-Prepare numpy arrays for `initial_position` `(n, 3)`, `box` `()`, `(1,)`, `(3,)`, or `(3, 3)`, and `type_idx` `(n,)`. `mass` gives one mass per atom type.
-
-```python
-from deepmd_jax.md import Simulation
-
-sim = Simulation(
-    model_path='model.pkl',
-    box=box,
-    type_idx=type_idx,
-    mass=[15.9994, 1.0078],            # ordered by type.raw if type 0=O,1=H; extxyz chemical_types=(1,8) would use [1.0078,15.9994]
-    routine='NVT',                     # 'NVE', 'NVT', 'NVT_langevin', or 'NPT'
-    dt=0.5,                            # femtoseconds
-    initial_position=initial_position, # Angstroms
-    temperature=300,                   # Kelvin; required for NVT/NPT/PIMD
-)
-
-trajectory = sim.run(10000)
-print(trajectory['position'].shape)    # (10001, n, 3), includes the initial frame
-trajectory = sim.run(10000)
-print(trajectory['position'].shape)    # (10000, n, 3), continuation omits the old initial frame
-```
-
-Routine choices:
-- `NVE`: velocity-Verlet, no thermostat.
-- `NVT`: Nose-Hoover thermostat.
-- `NVT_langevin`: BAOAB Langevin thermostat, with friction `1/tau_t`.
-- `NPT`: Nose-Hoover thermostat/barostat; set `pressure` in bar. `couple_axes` controls isotropic, semi-isotropic, or anisotropic orthorhombic box fluctuations.
-
-For PIMD, use the same setup and set `n_bead > 1` with `routine='NVT'` or `routine='NPT'`:
-
-```python
-sim = Simulation(
-    ...,
-    n_bead=16,  # number of ring-polymer beads
-)
-```
-
-`initial_position` may be `(n, 3)` and replicated to all beads, or explicitly `(n_bead, n, 3)`. PIMD `NVT` uses a PILE-L Langevin thermostat; PIMD `NPT` uses PILE-L plus a Langevin barostat. See [`md.py`](https://github.com/SparkyTruck/deepmd-jax/blob/main/deepmd_jax/md.py) for extra controls such as `tau_t`, `tau_p`, and `couple_axes`.
-
-## More Features and Usages
-
-### Fine-tuning a Model
-
-```python
-train(
-    init_model_path='pretrained_model.pkl',
-    fitting_only=True,  # omit to train all network parameters
-    adjust_energy_bias=True,  # constant energy shift adaptation, default False
-    # ...
-)
-```
-
-Adjust `step`, `lr`, `lr_limit`, and loss prefactors such as `s_pref_e`, `l_pref_e`, `s_pref_f`, and `l_pref_f` for your task.
-
-### Testing a Model
-
-Use `test()` to evaluate a model on one or more datasets:
-```python
-from deepmd_jax.train import test
-error_metrics, test_results = test(model_path, data_paths)
-```
-`test_results` contains a list of configs containing the predicted and true values for each configuration.
-### Evaluating a Model
-
-Use `evaluate()` on a batch of configurations with the same `type_idx`, where no ground truth is needed:
-```python
-from deepmd_jax.train import evaluate
-predictions = evaluate(model_path, coords, boxes, type_idx)
-```
-
-### Loss Metrics
-
-Energy losses for training and testing are reported per atom. Force losses, and losses for other
-atom-wise predictions, are reported per Cartesian component. The default
-training loss is `l1-mixed`, which is an MAE over configurations and atoms, with
-an RMS reduction inside each force or atomic vector; this makes training less
-sensitive to outlier vector components. You can instead pass `loss="l2"` to
-train with the conventional mean-squared loss. Testing reports `l1_mixed`, `rmse` (l2), and `mae` (l1) in `error_metrics`.
-
-### Atom-wise quantity prediction (Deep Wannier/Polarizability)
-
-```python
-train(
-      model_type='atomic',                   # Model type
-      rcut=6.0,                              # Cutoff radius
-      atomic_sel=[0],                        # indicating Wannier centers are associated to atoms of type 0
-      save_path='wannier.pkl',               # Path to save the trained model
-      train_data_path='/wannier/data/',      # Path (or a list of paths) to the training dataset
-      step=100000,                           # Number of training steps
-)
-```
-
-| `model_type` | Prediction per<br>selected atom | Default label file | Label shape |
-| --- | --- | --- | --- |
-| `atomic` | O(3)-equivariant<br>3-vector<br>e.g. Wannier centroid | `atomic_dipole.npy` | `(nframes, n_selected_atoms, 3)` |
-| `atomic_t2` | O(3)-equivariant<br>Symmetric 3×3 tensor<br>e.g. polarizability | `atomic_polarizability.npy` | `(nframes, n_selected_atoms, 9)` |
-| `atomic_scalar` | Invariant scalar<br>e.g. atomic energy | `atomic_energy.npy` | `(nframes, n_selected_atoms)` |
-
-Use `atomic_sel` to select atom types and `atomic_data_prefix` to override the `atomic_*` label prefix. Flattened per-frame labels are also accepted.
-
-### Training a DPLR Model
-```python
-# train a Wannier model first and then train DPLR
-train(
-      model_type='dplr',                     # Model type
-      rcut = 6.0,                            # Cutoff radius
-      save_path = 'dplr_model.pkl',          # Path to save the trained model
-      dplr_wannier_model_path='wannier.pkl', # Path to the trained Wannier model
-      train_data_path='/energy/force/data/', # Path (or a list of paths) to the training dataset
-      step=1000000,                          # Number of training steps
-      dplr_q_atoms=[6, 1],                   # Charge of atomic cores of each type (eg. oxygen and hydrogen)
-      dplr_q_wc = [-8],                      # Charge of Wannier centers associated to each atom in atomic_sel type
-)
-```
-
-### Training a Hybrid Ab Initio and Empirical Model
-```python
-train(
-      model_type='energy',                   # Model type
-      hybrid=True,                           # Set hybrid to true
-      rcut = 6.0,                            # Cutoff radius
-      save_path = 'model.pkl',               # Path to save the trained model
-      train_data_path='/energy/force/data/', # Path (or a list of paths) to the training dataset
-      step=1000000,                          # Number of training steps
-      obs_train_data_path = '/hybrid/data',  # Path (or a list of paths) with observable dataset
-      obs_temperature = 320,                 # Temperature in Kelvin corresponding to observable dataset
-      obs_target = 1.0,                      # Target (empirical) value of the observable
-      obs_batch_size = 100,                  # Batch size for observable loss. Usually >> 1 to allow reweighting
-      obs_s_pref = 0.02,                     # Starting value of prefactor in the observable loss term
-      obs_l_pref = 100,                      # Last value of prefactor in the observable loss term
-)
-```
-
-### Running with ASE
-
-An ASE calculator is provided and can be used to run energy minimizations or molecular dynamics. This is a minimal example with the same `initial_position`, `type_idx`, and `box` of shape `(3, 3)` or `(3,)`:
-```python
-from deepmd_jax.md import DPJaxCalculator
-from ase import Atoms
-from ase.md.langevin import Langevin
-from ase import units
-
-calc = DPJaxCalculator(model_path="./model.pkl", type_idx=type_idx)
-
-type_map = {0: "O", 1: "H"}
-symbols = [type_map[i] for i in type_idx]
-atoms = Atoms(
-    symbols=symbols,
-    positions=initial_position,
-    cell=box,
-    pbc=True
-)
-
-atoms.set_calculator(calc)
-
-dyn = Langevin(atoms, timestep=0.5 * units.fs, temperature_K=300, friction=0.01)
-dyn.run(10)  # 10 MD steps
-```
-
-The ASE calculator may run slower than the built-in `Simulation`, but you can take advantage of the rich ASE features, such as minimization routines, enhanced sampling, non-orthorhombic NPT simulations, etc.
-
-### Precision Settings
-
-By default, single precision `float32` is used for both training and simulation, which I find to be generally sufficient. However, if you need double precision, enable it at the **beginning** of your script with:
-
-```python
-import jax
-jax.config.update('jax_enable_x64', True)
-```
-
-### Multi-GPU and distributed GPU simulations
-
-Training currently uses only one GPU.
-For a single node with multiple GPUs, simulation uses all visible GPUs automatically.
-For distributed simulations, call `jax.distributed.initialize()` before importing `deepmd_jax`.
-But do import `deepmd_jax` before other JAX GPU computations.
-The following example demonstrates running on two nodes with four GPUs per node:
-
-```python
-import jax
-jax.distributed.initialize(local_device_ids=[0, 1, 2, 3])
-from deepmd_jax.md import Simulation
-sim = Simulation(...)
-sim.run(10000)
-```
+Use Python 3.12 or later in a separate environment. From the root of this
+branch's checkout, install the package with the following command.
 
 ```bash
-srun -N 2 -n 2 --ntasks-per-node=1 --gpus-per-task=4 python run.py
+python -m pip install -e .
 ```
 
-Guard your own file writes with `if jax.process_index() == 0`.
+### Running on different GPUs
 
-Water benchmarks on Perlmutter A100 GPUs, four GPUs per node; one-GPU references extrapolated from smaller cells:
+**Keep your usual training and MD scripts.** Activate the environment above
+and request a GPU as usual. If the job already runs GPU JAX in that environment,
+you normally need no changes to the Slurm submission script. Keep the site's
+GPU request, resource limits and device visibility settings. The scheduler
+allocates the GPU. DeepMD-JAX adapts to the devices JAX can see.
 
-<img src="docs/multi_gpu_scaling.png" width="480" alt="Scaling of DP, DP-MP, DPLR, and 64-bead DP PIMD on Perlmutter">
+| Stage | Automatic behavior | What you may need to do |
+| --- | --- | --- |
+| Training | The training planner selects a layout for the model, species and hardware. Training needs no custom CUDA build. | Leave `training_layout="auto"`. |
+| First GPU MD run on Linux | With the default `use_cuda_ffi=True`, the loader looks for a local library, then a cached build. If both are absent it runs the build script once under a lock. | Allow extra startup time. If your cluster only provides the CUDA toolkit through a module, load it before the first run or prebuild once as described below. |
+| Later runs and GPU changes | The same portable library can serve different GPU models. At startup the loader probes each local device. The planner selects compatible operations using precision, model shapes, neighbor capacity and device memory. | Leave `CUDA_ARCHS` unset. No model-specific GPU flags or per-job rebuild commands are needed for supported targets. |
+| JAX fallback | If the optional build fails or the runtime or GPU is incompatible, MD uses JAX. JAX can still run on the GPU. | Check `CUDA FFI` for availability and `Local potential layout` for the selected path. Set `use_cuda_ffi=False` to skip the custom build and loading entirely. |
 
-### Units
+The Python installation alone does not guarantee a working GPU driver or CUDA
+compiler. To check visibility inside a GPU allocation, run
+`python -c "import jax; print(jax.devices())"`. If only CPU devices appear,
+check the GPU allocation and JAX installation first.
 
-The default units are Angstrom, eV, femtosecond, and their derived units. The only exceptions are the parameters `temperature` (Kelvin), `pressure` (bar), and `mass` (Dalton) when initializing `Simulation()`.
+## Training
 
-### Printing Trajectories on the Fly
+The accelerated training loop groups compatible input shapes so JAX can reuse compiled functions. It packs type-specific network parameters and processes atoms and neighbors in blocks. Block sizes account for the atom counts of each species to limit work on padded entries. For atomic targets such as Deep Wannier (DW), the blocked path computes descriptors for selected center species.
 
-Pass `dump_prefix` to stream XYZ files instead of keeping the trajectory in memory. When `dump_prefix` is set, `sim.run()` returns `None` instead of a trajectory dictionary. The default `dump_content="positions"` writes `{prefix}_position.xyz` for classical MD; for PIMD, positions are split by bead as `{prefix}_position_bead0.xyz` etc., and `{prefix}_centroid.xyz` is also written. Use `dump_content="all"` to also write velocities. Files are overwritten unless `dump_mode='append'`.
+| Workload | Automatic selection |
+| --- | --- |
+| Short-range energy (DPSR), with or without MP | Uses blocked training when eligible. Batching type-pair operations reduces the number of separate computations in the compiled graph. |
+| Long-range energy (DPLR) | Uses blocking without MP when eligible. DPLR with MP defaults to the vectorized path. |
+| DW and other atomic targets | For eligible models without MP, the planner chooses blocking or vectorization based on the GPU, training length and fraction of selected centers. Atomic models with MP use vectorization. |
+| Mixed sizes or uneven species populations | Compatible shapes can share compilation. A large difference in species counts or neighbor capacity can increase padding and reduce the benefit. |
+
+Blocking requires a single device, a non-hybrid model and a complete set of active types. Use `training_layout="auto"` for normal runs. The startup log identifies the selected layout. Use `"native"` for reference comparisons, or `"blocked"` and `"vectorized"` to test a specific layout. Different reduction orders can produce small floating-point differences, especially with MP.
+
+## Molecular dynamics
+
+The simulation planner selects the short-range energy and Wannier paths independently after allocating the neighbor list. It uses the actual capacity for each species, the number of selected atoms, model widths, precision and available GPU memory.
+
+| Workload | Where the speedup comes from |
+| --- | --- |
+| Compressed FP32 potentials | Compatible CUDA kernels combine radial table lookup and descriptor accumulation, reducing intermediate memory traffic. Local fusion requires one device, a neighbor list, a single periodic image candidate and classical MD. |
+| Large systems or many neighbors | The planner sizes batches from the available memory. With MP it can tile the calculation or recompute intermediate values to limit peak memory. A larger box alone does not guarantee a larger speedup. |
+| Multiple chemical species | The planner uses direct fitting for a single active center species. With several active species, it can batch fitting operations when the GPU architecture supports it. |
+| MP models | Full CUDA fusion is available for compatible compressed FP32 networks with uniform MP widths of 32 or 64 and up to four MP layers. The planner prioritizes full fusion when eligible. Under memory pressure, other shapes can use tiled recomputation to reduce intermediate storage. |
+| DPLR | The energy and DW networks can use different layouts. CUDA charge assignment can also accelerate the mesh calculation. The remaining long-range work limits the overall reduction in time per step. |
+| Frequent trajectory output | A background writer processes one batch while the next batch transfers from the device. This overlap helps most when writing frequently. The simulation waits for outstanding writes before returning. |
+
+Some MD optimizations draw on ideas from [NVIDIA cuPotential](https://github.com/NVIDIA/cuPotential). The implementation applies spatial ordering of neighbor data and fused GPU operations to DeepMD-JAX descriptors. cuPotential is not a runtime dependency.
+
+### Training and simulation options
+
+Existing scripts can keep their defaults. Set these keywords on the indicated
+entry point. The layout controls how operations are grouped. CUDA switches
+allow individual kernels when the device, model and precision support them.
+
+| Entry point | Keyword and default | When to change it |
+| --- | --- | --- |
+| `train` | `training_layout="auto"` | Use `"native"` for the original parameter layout, `"vectorized"` to batch type operations or `"blocked"` to process species in blocks. Explicit blocking requires one device, complete active types and a non-hybrid energy or DPLR model or a non-MP atomic model. Unsupported explicit blocking raises an error. |
+| `Simulation` | `potential_layout="auto"` | Select the local potential implementation. `"native"` uses the model graph. `"fused"` requests combined descriptor operations where supported. This setting alone does not disable mesh kernels. |
+| `Simulation` | `sr_layout=None`, `atomic_layout=None` | Inherit `potential_layout`. Override either with `"auto"`, `"native"` or `"fused"` to tune the short-range energy and atomic (e.g. Wannier) networks independently. |
+| `Simulation` | `use_cuda_ffi=True` | Set to `False` to use JAX for all operators, including on GPU. This takes precedence over the other CUDA switches and preserves the requested precision. |
+| `Simulation` | `use_cuda_mp=True` | Set to `False` to disable both custom message-passing (MP) stages while retaining other eligible CUDA operations. |
+| `Simulation` | `use_cuda_stage3=True` | Set to `False` to disable full MP fusion while allowing the CUDA MP frontend. Requires `use_cuda_mp=True` to take effect. |
+| `Simulation` | `use_cuda_mesh=True` | Set to `False` to use JAX for DPLR charge assignment to the mesh, independently of local descriptor fusion. |
+| `Simulation` | `trim_mp_padding=False` | Opt in to a narrower sorted neighbor list for eligible fully fused classical CUDA runs with the default `neighbor_buffer_ratio=1.2`. Overflow can trigger replay and offset the memory savings. |
+
+For a JAX-only comparison, pass `use_cuda_ffi=False` to `Simulation`. To compare
+with the original local model graph as well, add `potential_layout="native"`.
+For frequent XYZ output, supply `type_symbols` to `Simulation` and call
+`sim.run(steps, dump_prefix="traj", dump_interval=1)`. The interval counts
+integration steps and defaults to `report_interval`. Background writing is
+automatic. Use `dump_mode="append"` to retain existing frames.
+
+### Where the acceleration code lives
+
+The public entry points remain in [train.py](deepmd_jax/train.py) and
+[md.py](deepmd_jax/md.py). Trajectory handling stays in `md.py` and
+`md_utils.py`. [acceleration.py](deepmd_jax/acceleration.py) selects layouts,
+configures compilation caching and checks that optional CUDA bindings come
+from the same package. The operator files sit beside the original modules.
+
+[simulation_ops.py](deepmd_jax/simulation_ops.py) implements the JAX operators.
+[cupo_ffi.py](deepmd_jax/cupo_ffi.py) registers the optional kernels in
+[cupo_kernels.cu](deepmd_jax/cupo_kernels.cu). Only the custom CUDA path
+needs the library produced by `build_ffi.sh`.
+
+### Optional CUDA prebuild
+
+For short jobs, compute nodes without a compiler or a read-only runtime
+environment, you can prebuild once in a writable checkout. Use the same
+Python environment and a compatible toolkit. No GPU is required for compilation.
+
+```bash
+PYTHON="$(command -v python)" bash deepmd_jax/build_ffi.sh
+```
+
+The script finds `nvcc` via `NVCC`, `CUDA_HOME/bin`, `CUDA_PATH/bin` or
+`PATH`, in that order. It needs JAX FFI headers and a compatible C++ compiler.
+The shared CUDA runtime must be available when loading the library.
+By default it builds all standard targets reported by `nvcc` from compute
+capability 6.0 onward and includes PTX for the highest target. A compatible
+driver may use that PTX on newer GPUs. An older GPU requires a toolkit
+that still supports it. To reduce build time and size for a fixed fleet,
+`CUDA_ARCHS` accepts comma-separated numeric targets from
+`nvcc --list-gpu-code` without the `sm_` prefix. This override limits portability.
+
+A manual build writes `libcupo_dpjax_portable.so` beside the bindings and
+takes priority over automatic builds. Rebuild it after changing JAX, the
+toolkit or kernel sources. Automatic builds use `$XDG_CACHE_HOME/deepmd_jax`
+(default `~/.cache/deepmd_jax`) and leave the installation untouched.
+The cache key includes source contents, Python environment path, JAX version,
+host architecture and target override. If only the toolkit changes, use the
+manual build to refresh the library. This cache is separate from JAX's
+compilation cache.
+
+### Reusing compiled functions
+
+For repeated runs with compatible shapes and hardware, enable the optional persistent compilation cache before constructing a model or simulation.
 
 ```python
-# Writes every 10 steps; overwrites unless dump_mode='append'.
-# under PIMD this writes traj_position_bead*.xyz and traj_centroid.xyz;
-sim.run(100000, dump_prefix="traj", dump_interval=10, dump_mode="append")
+from pathlib import Path
+from deepmd_jax.acceleration import enable_compilation_cache
+
+enable_compilation_cache(Path.home() / ".cache" / "deepmd_jax_accelerated")
 ```
 
-For XYZ output, pass `type_symbols=[...]` to `Simulation` unless the model was trained from extxyz (which already stores `chemical_types` in the model).
+Alternatively, set `DEEPMD_JAX_CACHE_DIR` before launching training or MD. Use a trusted, private directory. If an existing directory is readable by others, the helper uses a private subdirectory. It rejects directories writable by other users. The cache affects the Python process and takes time and disk space to populate. Choose a fresh directory after changing the backend or CUDA library.
 
-## Roadmap
+## Performance
 
-To-do list:
-- [ ] Model deviation API.
-- [ ] Transfer learning API.
-- [ ] Enhanced sampling.
+All three benchmarks use bulk water. The charts compare **Original** and **Accelerated** on RTX 4090 and V100. Speedup is original time divided by accelerated time for the same metric. The training and MD charts show estimated compilation overhead on the left and steady time per step on the right. The trajectory chart compares steady time per step only.
 
-This project is in active development, and if you encounter any issues, please feel free to contact me or open an issue on the GitHub page. You are also welcome to make custom modifications and pull requests. Have fun! 🚀
+### Training
 
-## Troubleshooting
+![Estimated compilation and steady training time by model and GPU](docs/training.png)
 
-If jax doesn't see a GPU when there is one, it could be due to the environment variable `LD_LIBRARY_PATH` not pointing to the right CUDA libraries. The simplest fix is running `unset LD_LIBRARY_PATH` in bash before launching python.
-For jupyter notebooks, you can install a kernel with
-```bash
-python -m ipykernel install --user --name deepmd-jax-cuda12 --display-name "Python (deepmd-jax-cuda12)" --env LD_LIBRARY_PATH ""
-```
-In certain HPC environments, an alternative solution is to `module load` a latest CUDA 12 version.
+Energy models benefit in both startup and steady training. MP shows the clearest reduction in compilation overhead. The steady-state gain for DW is smaller and is negligible on RTX 4090.
+
+### Molecular dynamics
+
+![Compilation and steady simulation time for 4096 water molecules on RTX 4090 and V100](docs/simulation.png)
+
+Steady-state acceleration is more pronounced on RTX 4090 than on V100 for all three models. On both GPUs, the steady-state speedup is larger for DPSR+MP than for DPSR. For DPSR+MP with 4096 water molecules, peak JAX memory use fell from about 3000 MiB to 310–440 MiB across the two GPUs.
+
+### Trajectory output
+
+The output comparison uses the same 4096-water system with frames saved every 1, 10 or 100 steps.
+
+![Steady time per step and speedup by trajectory output interval on RTX 4090 and V100](docs/trajectory.png)
+
+Writing every step gave the largest speedup, about 7.8× on RTX 4090 and 5.1× on V100. As the interval grows, writing accounts for less of the time per step and the gains approach those of regular MD. Shared storage load can also influence these timings.
+
+## Development credits
+
+The acceleration changes were developed with assistance from **gpt-6.3-Astra** and **gemini-4-carbon**.

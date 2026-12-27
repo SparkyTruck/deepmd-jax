@@ -5,6 +5,8 @@ import jax.numpy as jnp
 import time, datetime
 import flax.linen as nn
 from functools import partial
+from . import acceleration
+from .utils import pack_type_params, selected_type_blocks, type_blocks, _native_model
 from .utils import get_p3mlr_fn, get_p3mlr_grid_size, load_model, save_model, compress_model, dplr_charges, get_max_nbrs, neighborlist_is_efficient, assert_type_idx_in_valid_types
 from .data import Dataset, compute_lattice_candidate, get_atomic_stats
 from .dpmodel import DPModel
@@ -65,6 +67,7 @@ def train(
     init_model_path: str = None,
     fitting_only: bool = False,
     adjust_energy_bias: bool = False,
+    training_layout: str = "auto",
 ):
     '''
         Entry point for training deepmd-jax models.
@@ -119,6 +122,7 @@ def train(
             use_neighbor_list_when_possible: use a simple training neighborlist when the lattice candidate count is one.
             init_model_path: initialize from a saved model, retaining its architecture, type mapping, statistics, and biases; architecture arguments are ignored. Starts a new optimizer.
             fitting_only: train only fitting networks; requires init_model_path. Otherwise all network parameters are trained.
+            training_layout: auto, native, blocked or vectorized. Does not change the checkpoint format.
             adjust_energy_bias: refit per-type biases to mean training energy residuals for a loaded energy/dplr model; ignored otherwise. Defaults to False.
         --- Input arguments specific for hybrid ab initio and empirical models:
             hybrid: whether to train hybrid ab initio and empirical models.
@@ -132,6 +136,7 @@ def train(
     '''
     
     TIC = time.time()
+    acceleration.maybe_enable_env_compilation_cache()
     if jax.device_count() > 1:
         print('# Note: Currently only one device will be used for training.')
 
@@ -354,6 +359,29 @@ def train(
                 'dplr_beta': dplr_beta,
                 'dplr_resolution': dplr_resolution,
             })
+
+    max_leaf_counts = np.max(
+        [np.bincount(leaf.type_idx, minlength=params["ntypes"]) for leaf in train_data.get_leaves()],
+        axis=0,
+    )
+    layout = acceleration.training_layout(
+        training_layout, model_type, mp=mp, hybrid=hybrid,
+        single_device=jax.device_count() == 1, device=jax.devices()[0],
+        complete_types=np.array_equal(params["valid_types"], np.arange(params["ntypes"])),
+        steps=step,
+        type_counts=max_leaf_counts,
+        nsel=params.get("nsel"),
+    )
+    # Exported energy checkpoints have separate type-pair weights. Only
+    # native and blocked layouts know how to restart from that structure.
+    if init_model_path is not None and layout == "vectorized" and not params["atomic"] and not mp:
+        if training_layout != "auto":
+            raise ValueError("Use native or blocked when restarting a non-MP energy checkpoint")
+        layout = "native"
+    block_training = layout == "blocked"
+    print(f"# Training layout: {layout}")
+    if init_model_path is None:
+        params["batch_types"] = layout != "native"
         model = DPModel(params)
 
         # initialize model variables
@@ -361,19 +389,36 @@ def train(
         static_args = _get_static_args(type_idx, lattice_args)
         if seed is None:
             seed = np.random.randint(65536)
-        variables = jax.jit(model.init, static_argnums=3)(
-                        jax.random.PRNGKey(seed),
-                        batch['coord'][0],
-                        batch['box'][0],
-                        static_args,
-                    )
+        key = jax.random.PRNGKey(seed)
+        positions = batch['coord'][0]
+        box = batch['box'][0]
+        if block_training:
+            # Native module paths and RNG keys are independent of the number of atoms per species.
+            count = params['ntypes']
+            native = DPModel(dict(params, batch_types=False))
+            dummy = jnp.zeros((count, 3), dtype=positions.dtype)
+            arguments = nn.FrozenDict(type_idx=tuple(range(count)))
+            # Use lazy_init for both mp and non-mp to avoid XLA-compiling an unbatched ntypes^2 init graph.
+            initial = native.lazy_init(key, jax.ShapeDtypeStruct(dummy.shape, dummy.dtype),
+                                       jax.ShapeDtypeStruct((3, 3), dummy.dtype), arguments)
+            variables = {'params': pack_type_params(initial['params'], count, mp, atomic=params['atomic'], nsel=params.get('nsel'))}
+        elif mp:
+            # Avoid compiling a separate random-initialization graph for every pair.
+            shape = jax.ShapeDtypeStruct(positions.shape, jax.dtypes.canonicalize_dtype(positions.dtype))
+            cell = jax.ShapeDtypeStruct(box.shape, jax.dtypes.canonicalize_dtype(box.dtype))
+            variables = model.lazy_init(key, shape, cell, static_args)
+        else:
+            variables = jax.jit(model.init, static_argnums=3)(key, positions, box, static_args)
     else:
+        params["batch_types"] = layout != "native"
+        if block_training:
+            variables = {'params': pack_type_params(variables['params'], params['ntypes'], mp, atomic=params['atomic'], nsel=params.get('nsel'))}
         model = DPModel(dict(params, is_compressed=False, hybrid=hybrid, atomic_data_prefix=atomic_data_prefix))
         variables = {'params': variables['params']}
         print('# Training %s.' % ('fitting networks only' if fitting_only else 'all network parameters'))
         if adjust_energy_bias and not params['atomic']:
             model = _adjust_energy_bias(model, variables, train_data, getstat_bs)
-    print('# Model params:', {k:v for k,v in model.params.items() if k != 'dplr_wannier_model_and_variables'})
+    print('# Model params:', {k:v for k,v in model.params.items() if k not in ('dplr_wannier_model_and_variables', 'batch_types')})
     print('# Model initialized with parameter count %d.' %
            sum(i.size for i in jax.tree_util.tree_flatten(variables)[0]))
     
@@ -392,7 +437,10 @@ def train(
     optimizer = optax.adam(learning_rate = lr_scheduler,
                            b2 = beta2)
     if fitting_only:
-        labels = jax.tree_util.tree_map_with_path(lambda path, _: 'fit' if path[1].key.startswith('fitting_net_') else 'freeze', variables)
+        def fitting_label(path, value):
+            return 'fit' if path[1].key.startswith(('fitting_net_', 'stacked_fitting_net_')) else 'freeze'
+
+        labels = jax.tree_util.tree_map_with_path(fitting_label, variables)
         optimizer = optax.multi_transform({'fit': optimizer, 'freeze': optax.set_to_zero()}, labels)
     opt_state = optimizer.init(variables)
 
@@ -411,6 +459,13 @@ def train(
     if hybrid:
         _single_state_obs = {'lobs_avg': 0., 'obs_term_avg': 0., 'obs_mean': 0., 'logweights': [0.], 'ESS': 1. }
         state_obs = {k: _single_state_obs for k in range(len(obs_train_data_path))}
+
+    # Match the strong scalar loss types returned by the first optimizer step.
+    if not hybrid and params.get('batch_types', False):
+        state['iteration'] = jnp.asarray(0)
+        for key in state:
+            if key != 'iteration':
+                state[key] = jnp.zeros((), dtype=jnp.float32)
 
     @partial(jax.jit, static_argnames=('static_args',))
     def train_step(batch, variables, opt_state, state, static_args):
@@ -510,25 +565,32 @@ def train(
         line += f' Time {time.time() - tic:.2f}s'
         print(line)
 
+    plans = {}
+    if 'embeddings' in variables['params']:
+        plans = block_training_plans([train_data, val_data], params)
+
     # training loop
     tic = time.time()
     for iteration in range(int(step+1)):
-        if use_val_data and iteration % print_every == 0:
+        report = iteration % print_every == 0
+        if use_val_data and report:
             val_batch = get_batch_val()
             loss_val = []
             for one_batch in val_batch:
                 v_batch, type_idx, lattice_args = one_batch
                 static_args = _get_static_args(type_idx, lattice_args)
+                v_batch, static_args = planned_batch(v_batch, static_args, plans)
                 loss_val.append(val_step(v_batch, variables, static_args))
 
         batch, type_idx, lattice_args = get_batch_train()
         static_args = _get_static_args(type_idx, lattice_args)
+        batch, static_args = planned_batch(batch, static_args, plans)
         variables, opt_state, state = train_step(batch,
                                                  variables,
                                                  opt_state,
                                                  state,
                                                  static_args)
-        
+
         # training step part 2 in hybrid observable training
         if hybrid and iteration % obs_step_every == 0:
             # observable train step
@@ -540,12 +602,13 @@ def train(
                                                         opt_state,
                                                         state_obs,
                                                         static_args,
-                                                        obs_position=i) 
+                                                        obs_position=i)
 
-        if iteration % print_every == 0:
+        if report:
             print_step()
             tic = time.time()
 
+    model, variables = _native_model(model, variables)
     # compress, save, and finish
     if compress:
         model, variables = compress_model(model,
@@ -825,6 +888,188 @@ def evaluate(
             result['predicted_atomic'] for result in test_results], axis=0)
     }
     
+
+def split_training_buckets(entries):
+    """Bound padding for heterogeneous compositions without compiling once per leaf.
+
+    Compare the padded center/neighbor area of a merged bucket with the sum of
+    its members' individual areas. Only split when at least 20% is avoidable.
+    """
+    if len(entries) < 2 or max(max(entry[2]) for entry in entries) <= 32:
+        return [entries]
+
+    def shape(entry):
+        blocks = int(np.sum((entry[2] + 15) // 16))
+        tiles = np.maximum(1, (entry[3] + 7) // 8)
+        return np.r_[blocks, tiles]
+
+    def cost(layout):
+        return int(layout[0] * layout[1:].sum())
+
+    layouts = np.stack([shape(entry) for entry in entries])
+    individual = [cost(layout) for layout in layouts]
+    if len(entries) * cost(layouts.max(axis=0)) <= 1.25 * sum(individual):
+        return [entries]
+
+    # Place large leaves first. Prefer a compatible existing shape, but cap
+    # specialization at four shapes per active-count and lattice signature.
+    groups = []
+    for index in sorted(range(len(entries)), key=individual.__getitem__, reverse=True):
+        def extra_work(group):
+            layout, members = group
+            combined = np.maximum(layout, layouts[index])
+            return (len(members) + 1) * cost(combined) - len(members) * cost(layout)
+
+        if groups:
+            layout, members = min(groups, key=extra_work)
+            if len(groups) >= 4 or extra_work((layout, members)) <= 1.25 * individual[index]:
+                np.maximum(layout, layouts[index], out=layout)
+                members.append(entries[index])
+                continue
+        groups.append((layouts[index].copy(), [entries[index]]))
+    return [members for _, members in groups]
+
+
+def _training_block_size(counts, default):
+    """Choose a common block length for a bucket of active species counts.
+
+    Rows represent compositions, columns represent species. The same rule
+    applies to center counts and to a single row of neighbor capacities.
+    """
+    counts = np.maximum(1, np.asarray(counts))
+    largest = int(counts.max())
+    if largest <= 2 * default:
+        return largest
+    if counts.shape[1] < 3:
+        return default
+
+    def block_count(size):
+        return int(np.max(np.sum((counts + size - 1) // size, axis=1)))
+
+    # Allow one extra slot of work per block for gathering weights. Never
+    # increase padded storage compared with the original fixed block length.
+    capacity = default * block_count(default)
+    candidates = []
+    for size in range(default // 2, 2 * default + 1):
+        blocks = block_count(size)
+        if size * blocks <= capacity:
+            candidates.append(((size + 1) * blocks, blocks, size))
+    return min(candidates)[2]
+
+
+def block_training_plans(datasets, config):
+    """Share compatible training shapes while keeping true atom counts dynamic."""
+    is_atomic = bool(config.get("atomic", False))
+    nsel_list = [int(t) for t in config.get("nsel", ())] if is_atomic else []
+    groups = {}
+    for dataset in datasets:
+        if dataset is None:
+            continue
+        for leaf in dataset.get_leaves():
+            lattice = leaf.lattice_args
+            kinds = tuple(leaf.type_idx)
+            images = tuple(lattice["lattice_cand"])
+            limit = lattice["lattice_max"]
+            if lattice["use_neighborlist"] and limit == 1:
+                capacities = np.asarray(lattice["max_nbrs"])
+            elif len(images) == 1 or lattice["ortho"]:
+                copies = images if limit > 1 else ()
+                capacity = get_max_nbrs(leaf.data["coord"], leaf.data["box"], kinds, tuple(leaf.type_count),
+                                        config["rcut"] + 1e-4, lattice.get("ortho", False), copies)
+                capacities = np.asarray(capacity) + int(len(images) > 1 and not copies)
+            else:
+                continue
+            active = np.unique(kinds)
+            columns = capacities[active]
+            all_counts = np.bincount(kinds, minlength=config["ntypes"])[active]
+            if is_atomic:
+                active_set = set(int(a) for a in active)
+                sel_present = tuple(t for t in nsel_list if t in active_set)
+                if not sel_present:
+                    continue
+                kinds_arr = np.asarray(kinds, dtype=np.int32)
+                sel_counts = np.array([int(np.sum(kinds_arr == t)) for t in sel_present], dtype=np.int32)
+                key = (len(active), sel_present, images, limit)
+                groups.setdefault(key, []).append((kinds, lattice, sel_counts, columns, all_counts))
+            else:
+                key = (len(active), images, limit)
+                groups.setdefault(key, []).append((kinds, lattice, all_counts, columns))
+
+    result = {}
+    buckets = [(key, group) for key, entries in groups.items() for group in split_training_buckets(entries)]
+    if is_atomic:
+        for (_count, _sel_present, images, limit), entries in buckets:
+            block_size = _training_block_size([entry[2] for entry in entries], 16)
+            sel_blocks = max(1, max(int(np.sum((entry[2] + block_size - 1) // block_size)) for entry in entries))
+            all_blocks = max(1, max(int(np.sum((entry[4] + block_size - 1) // block_size)) for entry in entries))
+            padded_sel_atoms = max(1, max(int(np.sum(entry[2])) for entry in entries))
+            bounds = np.max([entry[3] for entry in entries], axis=0)
+            tile_size = _training_block_size([bounds], 8)
+            tiles = tuple(map(int, np.maximum(1, (bounds + tile_size - 1) // tile_size)))
+            width = tile_size * max(tiles)
+            ortho = all(entry[1].get("ortho", False) for entry in entries)
+            cell = dict(lattice_cand=images, lattice_max=limit, ortho=ortho)
+            template = nn.FrozenDict(
+                block_width=width,
+                lattice=cell,
+                padded_atoms=all_blocks * block_size,
+                padded_sel_atoms=padded_sel_atoms,
+                tile_counts=tiles,
+            )
+            if limit > 1 and ortho:
+                template = template.copy({"compact_images": True})
+            for kinds, lattice, _, _, _ in entries:
+                result[_get_static_args(kinds, lattice)] = (
+                    template,
+                    selected_type_blocks(
+                        kinds,
+                        nsel_list,
+                        config["valid_types"],
+                        block_size,
+                        sel_blocks=sel_blocks,
+                        all_blocks=all_blocks,
+                        padded_sel_atoms=padded_sel_atoms,
+                    ),
+                )
+        return result
+
+    for (_count, images, limit), entries in buckets:
+        block_size = _training_block_size([entry[2] for entry in entries], 16)
+        blocks = max(int(np.sum((entry[2] + block_size - 1) // block_size)) for entry in entries)
+        bounds = np.max([entry[3] for entry in entries], axis=0)
+        tile_size = _training_block_size([bounds], 8)
+        tiles = tuple(map(int, np.maximum(1, (bounds + tile_size - 1) // tile_size)))
+        width = tile_size * max(tiles)
+        ortho = all(entry[1].get("ortho", False) for entry in entries)
+        cell = dict(lattice_cand=images, lattice_max=limit, ortho=ortho)
+        template = nn.FrozenDict(block_width=width, lattice=cell,
+                                 padded_atoms=blocks * block_size, tile_counts=tiles)
+        if limit > 1 and ortho:
+            template = template.copy({"compact_images": True})
+        for kinds, lattice, _, _ in entries:
+            result[_get_static_args(kinds, lattice)] = template, type_blocks(kinds, block_size, blocks)
+    return result
+
+
+def planned_batch(batch, static, plans):
+    """Attach runtime indices only to leaves sharing a compatible layout."""
+    if static not in plans:
+        return batch, static
+    template, runtime = plans[static]
+    batch = dict(batch)
+    if 'padded_atoms' in template:
+        padding = template['padded_atoms'] - batch['coord'].shape[1]
+        if padding > 0:
+            batch['coord'] = np.pad(batch['coord'], ((0, 0), (0, padding), (0, 0)))
+            if 'force' in batch:
+                batch['force'] = np.pad(batch['force'], ((0, 0), (0, padding), (0, 0)))
+    if 'padded_sel_atoms' in template and 'atomic' in batch:
+        sel_padding = template['padded_sel_atoms'] - batch['atomic'].shape[1]
+        if sel_padding > 0:
+            extra_axes = ((0, 0),) * (batch['atomic'].ndim - 2)
+            batch['atomic'] = np.pad(batch['atomic'], ((0, 0), (0, sel_padding)) + extra_axes)
+    return dict(batch, runtime=runtime), template
+
 def _get_static_args(type_idx, lattice_args):
     return nn.FrozenDict({'type_idx': tuple(type_idx),
                           'lattice': lattice_args,

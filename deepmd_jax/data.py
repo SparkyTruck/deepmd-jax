@@ -8,18 +8,27 @@ from flax.core import FrozenDict
 from os.path import abspath
 from time import time
 from ase.io import read
-from .utils import shift, get_relative_coord, get_neighbor_list, get_max_nbrs, neighborlist_is_efficient, sr
+from .utils import packed_pairs, shift, get_relative_coord, get_neighbor_list, get_max_nbrs, neighborlist_is_efficient, sr
 
 
 @partial(jax.jit, static_argnums=(2,3,4,5))
 def _get_stats_batch(coord, box, type_idx, type_count, rcut, lattice_args):
     def one_frame(coord, box):
-        nbrs_nm = get_neighbor_list(coord, box, type_idx, type_count, rcut,
-                                    lattice_args['max_nbrs']) \
-                   if lattice_args['use_neighborlist'] else None
-        coord = coord[np.argsort(type_idx, kind='stable')]
-        r_nm = get_relative_coord(coord, box, type_count, lattice_args, nbrs_nm, K=1)[1]
-        sr_nM = [sr(jnp.concatenate(r, axis=-1), rcut) for r in r_nm]
+        if len(lattice_args['lattice_cand']) == 1:
+            capacities = lattice_args['max_nbrs'] if lattice_args['use_neighborlist'] else None
+            sorted_coord = coord[np.argsort(type_idx, kind='stable')]
+            _, radius = packed_pairs(sorted_coord, box, type_count, rcut, capacities)
+            widths = type_count if capacities is None else capacities
+            # Restore the original reduction order without padded slots.
+            keep = np.arange(max(widths)) < np.asarray(widths)[:, None]
+            radial = sr(radius.transpose(0, 2, 1, 3)[:, :, keep], rcut)
+            sr_nM = [radial[i, :size] for i, size in enumerate(type_count)]
+        else:
+            # Compute all retained images once in stable type order, then split just the center axis.
+            sorted_coord = coord[np.argsort(type_idx, kind="stable")]
+            _, distances = get_relative_coord(sorted_coord, box, (len(coord),), lattice_args, None, K=1)
+            radial = sr(distances[0][0], rcut)
+            sr_nM = jnp.split(radial, np.cumsum(type_count)[:-1], axis=0)
         sr_sum = jnp.array([s.sum() for s in sr_nM])
         sr_sum2 = jnp.array([(s**2).sum() for s in sr_nM])
         sr_count = jnp.array([(s > 1e-15).sum() for s in sr_nM])
@@ -188,7 +197,7 @@ class DatasetLeaf:
             type_idx, type_count = tuple(self.type_idx), tuple(self.type_count)
             tic = time()
             max_nbrs = get_max_nbrs(self.data['coord'], self.data['box'], type_idx,
-                                  type_count, rcut)
+                                  type_count, rcut, self.lattice_args["ortho"])
             max_nbrs = tuple(map(int, np.array(max_nbrs)))
             print('# Neighborlist max neighbors per type:', max_nbrs,
                   'Time: %.2f s' % (time() - tic))
