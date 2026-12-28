@@ -45,7 +45,7 @@ The accelerated training loop groups compatible input shapes so JAX can reuse co
 | Workload | Automatic selection |
 | --- | --- |
 | Short-range energy (DPSR), with or without MP | Uses blocked training when eligible. Batching type-pair operations reduces the number of separate computations in the compiled graph. |
-| Long-range energy (DPLR) | Uses blocking without MP when eligible. DPLR with MP defaults to the vectorized path. |
+| Long-range energy (DPLR) | Uses blocking with or without MP when eligible. Set `training_layout="vectorized"` to use the previous DPLR+MP layout. |
 | DW and other atomic targets | For eligible models without MP, the planner chooses blocking or vectorization based on the GPU, training length and fraction of selected centers. Atomic models with MP use vectorization. |
 | Mixed sizes or uneven species populations | Compatible shapes can share compilation. A large difference in species counts or neighbor capacity can increase padding and reduce the benefit. |
 

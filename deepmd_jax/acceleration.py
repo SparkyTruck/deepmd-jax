@@ -208,7 +208,7 @@ def training_layout(
         )
     if requested != "auto":
         return requested
-    if can_block_energy and (model_type == "energy" or not mp):
+    if can_block_energy:
         return "blocked"
     if can_block_atomic:
         profile = inspect_device(device)
