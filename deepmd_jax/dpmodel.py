@@ -394,8 +394,17 @@ def block_atomic_descriptor(config, variables, runtime, target_kinds, delta, rad
     values = ((radial - mean) / scale)[..., None]
 
     network = embedding_net(tuple(config["embed_widths"]), parent=None)
-    emb_params = jax.tree.map(lambda value: value[lookup_pair], weights["embeddings"][0])
-    embedded = jax.vmap(jax.vmap(network.apply))({"params": emb_params}, values)
+    if "wannier_tables" in variables:
+        # Preserve the native interpolation and its coordinate derivative.
+        tables = jax.tree.map(lambda value: value[lookup_pair], variables["wannier_tables"])
+
+        def interpolate(table, inputs):
+            return network.apply({"compress_var": table}, inputs, compress=True)
+
+        embedded = jax.vmap(jax.vmap(interpolate))(tables, values)
+    else:
+        emb_params = jax.tree.map(lambda value: value[lookup_pair], weights["embeddings"][0])
+        embedded = jax.vmap(jax.vmap(network.apply))({"params": emb_params}, values)
 
     tensor = jnp.einsum("hbnxm,hbnmc->hnxc", matrix, embedded) / config["Nnbrs"]
     tensor = tensor.reshape(sel_indices.size, *tensor.shape[-2:])
@@ -441,7 +450,8 @@ def block_energy(config, variables, coord, box, static, neighbors):
     tile_counts = static.get("tile_counts", ())
     target_kinds = np.repeat(np.arange(len(tile_counts)), tile_counts) if tile_counts else None
 
-    if config.get("atomic", False):
+    # MP needs moments for every neighbor species before selecting output rows.
+    if config.get("atomic", False) and not config.get("use_mp"):
         if runtime is None:
             types = np.asarray(static["type_idx"])
             counts = np.bincount(types, minlength=config["ntypes"])
@@ -508,13 +518,30 @@ def block_descriptor(config, variables, runtime, target_kinds, delta, radius, ta
     """Evaluate the native embedding, optional messages and fitting network on center blocks."""
     indices, mask, active, species, _, _ = runtime
     weights = variables["params"]
+    atomic_mp = config.get("atomic", False) and config.get("use_mp", False)
+    types = config["ntypes"]
+    if atomic_mp:
+        # Geometry uses raw IDs; embeddings and moments use trained-species positions.
+        trained = list(config["valid_types"])
+        types = len(trained)
+        active = np.asarray([trained.index(t) for t in active], dtype=np.int32)
     center_types = active[species]
     rows = slice(None)
-    types = config["ntypes"]
     center_keys = center_types
     pair = center_types[:, None] * types + active[None]
     lookup_pair = pair if target_kinds is None else pair[:, target_kinds]
     direct_pair = lookup_pair
+    if atomic_mp:
+        selected = np.asarray([trained.index(t) for t in config["nsel"]], dtype=np.int32)
+        rows = np.flatnonzero(np.isin(center_types, selected))
+        if not rows.size:
+            return jnp.zeros((0, 3), delta.dtype), jnp.zeros((0, 3, config["embedMP_widths"][-1]), delta.dtype)
+        selection_index = np.zeros(types, dtype=int)
+        selection_index[selected] = np.arange(len(selected))
+        center_keys = selection_index[center_types[rows]]
+        direct_pair = center_keys[:, None] * types + active[None]
+        if target_kinds is not None:
+            direct_pair = direct_pair[:, target_kinds]
     scale = jnp.asarray(config["sr_std"])[center_types, None, None, None]
     radial = sr(radius, config["rcut"])
     directions = (delta / (radius[..., None] + 1e-16)).swapaxes(-1, -2)
@@ -525,6 +552,13 @@ def block_descriptor(config, variables, runtime, target_kinds, delta, radius, ta
     def embed(group, widths, inputs, **options):
         network = embedding_net(tuple(widths), parent=None, **options)
         keys = direct_pair if group in (0, 3) else lookup_pair
+        if group < 3 and "message_tables" in variables:
+            tables = jax.tree.map(lambda value: value[keys], variables["message_tables"][str(group)])
+
+            def interpolate(table, inputs):
+                return network.apply({"compress_var": table}, inputs, compress=True)
+
+            return jax.vmap(jax.vmap(interpolate))(tables, inputs)
         params = jax.tree.map(lambda value: value[keys], weights["embeddings"][group])
         return jax.vmap(jax.vmap(network.apply))({"params": params}, inputs)
 
@@ -544,7 +578,7 @@ def block_descriptor(config, variables, runtime, target_kinds, delta, radius, ta
                 keys = center_keys[:, None] * types + active[None]
                 tensor = tensor[rows]
             else:
-                receivers = active
+                receivers = np.arange(len(selected)) if atomic_mp else active
                 keys = receivers[None, :] * types + center_types[:, None]
             projection = weights["projections"][offset]
             if offset < 2:
@@ -559,18 +593,39 @@ def block_descriptor(config, variables, runtime, target_kinds, delta, radius, ta
                 if target_kinds is not None:
                     result = result[:, target_kinds]
                 return result[:, :, :, None]
-            by_type = result.swapaxes(0, 1).reshape(len(active), indices.size, -1)
-            return by_type[species[rows, None, None, None], targets[rows]]
+            by_type = result.swapaxes(0, 1).reshape(len(receivers), indices.size, -1)
+            receiver_keys = center_keys if atomic_mp else species[rows]
+            return by_type[receiver_keys[:, None, None, None], targets[rows]]
 
         scalar = project(center, 0) + project(target, 1)
         vectors = project(center, 2) + project(target, 3)
         angular = matrix[rows, :, :, 1:4, :].swapaxes(-1, -2)
         field = scalar + (angular[..., None] * vectors.reshape(*targets[rows].shape, 3, -1)).sum(-2)
         field = field + direct
+        if atomic_mp:
+            norms = weights["atomic_layer_norms"][direct_pair]
+            field *= norms.reshape(*direct_pair.shape, 1, 1, 1) ** 2
         embedded = embed(3, message, field, in_bias_only=True, dt_layers=tuple(range(2, len(message))))
     else:
         embedded = embed(0, widths, values[rows])
     tensor = jnp.einsum("hbnxm,hbnmc->hnxc", matrix[rows], embedded) / config["Nnbrs"]
+    if atomic_mp:
+        # Restore original atom order after dropping padding and unselected rows.
+        slots = np.flatnonzero(mask[rows])
+        ordered = slots[np.argsort(indices[rows].ravel()[slots])]
+        tensor = tensor.reshape(indices[rows].size, *tensor.shape[-2:])
+        features = invariant_features(tensor[:, 0] + weights["Tbias"], tensor[:, 1:4], tensor[:, 4:],
+                                      config["axis"], config["use_2nd"])
+        fitting = fitting_net(tuple(config["fit_widths"]), use_final=False, parent=None)
+        params = jax.tree.map(lambda value: value[center_keys], weights["fitting_net_blocks"])
+        fit = jax.vmap(fitting.apply)({"params": params}, features.reshape(*indices[rows].shape, -1))
+        raw_types = np.asarray(trained)[center_types[rows]]
+        norm = np.broadcast_to(config["out_norm"], (config["ntypes"],))[raw_types]
+        vectors = tensor[:, 1:4]
+        prediction = (fit.reshape(len(tensor), 1, -1) * vectors).sum(-1)
+        prediction *= jnp.repeat(jnp.asarray(norm, dtype=tensor.dtype), indices.shape[1])[:, None]
+        return prediction[ordered], vectors[ordered]
+
     tensor = tensor.reshape(indices.size, *tensor.shape[-2:])
     features = invariant_features(tensor[:, 0] + weights["Tbias"], tensor[:, 1:4], tensor[:, 4:],
                                   config["axis"], config["use_2nd"])

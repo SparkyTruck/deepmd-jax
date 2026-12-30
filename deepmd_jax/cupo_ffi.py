@@ -6,9 +6,11 @@ import ctypes
 import hashlib
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import warnings
+from functools import lru_cache
 from pathlib import Path
 
 import jax
@@ -25,6 +27,7 @@ from .simulation_ops import (
 
 _PACKAGE = Path(__file__).resolve().parent
 _LIBRARY_NAME = "libcupo_dpjax_portable.so"
+_BUILD_INPUTS = ("build_ffi.sh", "cupo_kernels.cu", "cupo_ffi.py")
 
 _FFI_REGISTERED = False
 _FFI_AVAILABLE = False
@@ -42,29 +45,69 @@ _FFI_SYMBOLS = (
 )
 
 
-def _build_directory() -> Path:
-    """Separate builds by source, environment and optional target override."""
-    digest = hashlib.sha256()
-    for name in ("build_ffi.sh", "cupo_kernels.cu", "cupo_ffi.py"):
+def _cuda_compiler() -> str:
+    """Resolve the compiler in the same order as the standalone build script."""
+    compiler = os.getenv("NVCC")
+    if not compiler:
+        for variable in ("CUDA_HOME", "CUDA_PATH"):
+            root = os.getenv(variable)
+            if root and os.access(Path(root) / "bin/nvcc", os.X_OK):
+                compiler = str(Path(root) / "bin/nvcc")
+                break
+    executable = shutil.which(compiler or "nvcc")
+    if not executable:
+        raise FileNotFoundError("Set NVCC or CUDA_HOME, or add nvcc to PATH.")
+    return str(Path(executable).resolve(strict=True))
+
+
+@lru_cache(maxsize=8)
+def _source_digest(compiler, mtime_ns, size, archs, source_stats):
+    """Cache source reads until the compiler, targets or any build input changes."""
+    digest = hashlib.sha256(f"{mtime_ns}:{size}".encode())
+    for name in _BUILD_INPUTS:
         digest.update((_PACKAGE / name).read_bytes())
-    for value in (sys.prefix, jax.__version__, platform.machine(), os.getenv("CUDA_ARCHS", "")):
+    for value in (compiler, sys.prefix, jax.__version__, platform.machine(), archs):
         digest.update(value.encode() + b"\0")
+    return digest.hexdigest()
+
+
+def _build_directory(compiler: str | None = None) -> Path:
+    """Separate builds by source, environment and optional target override."""
+    compiler = compiler or _cuda_compiler()
+    compiler = os.path.realpath(compiler)
+    info = os.stat(compiler)
+    inputs = _BUILD_INPUTS
+    source_stats = tuple((_PACKAGE / name).stat().st_mtime_ns for name in inputs)
+    digest = _source_digest(compiler, info.st_mtime_ns, info.st_size, os.getenv("CUDA_ARCHS", ""), source_stats)
     cache = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-    return Path(cache) / "deepmd_jax" / digest.hexdigest()
+    return Path(cache) / "deepmd_jax" / digest
+
+
+@lru_cache(maxsize=1)
+def _warn_build_unavailable(message: str) -> None:
+    warnings.warn(message, RuntimeWarning, stacklevel=3)
 
 
 def _find_or_build_library() -> Path | None:
     """Prefer a manual build, then share one portable build across GPU jobs."""
     installed = _PACKAGE / _LIBRARY_NAME
     if installed.is_file():
-        return installed
+        # Check the Python ABI as well as the CUDA and build sources.
+        # A binary-only distribution can omit the compilation units.
+        built_at = installed.stat().st_mtime_ns
+        inputs = (_PACKAGE / name for name in _BUILD_INPUTS)
+        if all(not path.exists() or path.stat().st_mtime_ns <= built_at for path in inputs):
+            return installed
+        if not sys.platform.startswith("linux"):
+            _warn_build_unavailable("Packaged CUDA library is stale. Using JAX.")
     if not sys.platform.startswith("linux"):
         return None
 
     import fcntl
 
     try:
-        directory = _build_directory()
+        compiler = _cuda_compiler()
+        directory = _build_directory(compiler)
         library = directory / _LIBRARY_NAME
         if library.is_file():
             return library
@@ -76,12 +119,12 @@ def _find_or_build_library() -> Path | None:
                 return library
             subprocess.run(
                 ["bash", str(_PACKAGE / "build_ffi.sh"), str(directory)],
-                env={**os.environ, "PYTHON": sys.executable},
+                env={**os.environ, "PYTHON": sys.executable, "NVCC": compiler},
                 check=True,
             )
             return library if library.is_file() else None
     except (OSError, subprocess.CalledProcessError, RuntimeError) as error:
-        warnings.warn(f"Optional CUDA build unavailable ({error}). Using JAX.", RuntimeWarning, stacklevel=2)
+        _warn_build_unavailable(f"Optional CUDA build unavailable ({error}). Using JAX.")
         return None
 
 
@@ -96,7 +139,9 @@ def _supports_local_devices(library: ctypes.CDLL, devices: list) -> bool:
     for device in devices:
         ordinal = getattr(device, "local_hardware_id", None)
         if ordinal is None:
-            return False
+            if len(devices) != 1 or jax.process_count() != 1:
+                return False
+            ordinal = 0
         result = probe(ordinal)
         if result < 0:
             raise RuntimeError("CUDA could not restore the previous device after the kernel probe.")
@@ -312,7 +357,7 @@ def mp_pair_frontend(
     b_rows = int(nbrs_b.shape[0])
     m_cap = int(nbrs_b.shape[1])
     e_dim = int(sv_center_zb.shape[-1])
-    srmin_val, _srmax_val, delta_hi_val, delta_lo_val = meta_zb
+    srmin_val, srmax_val, delta_hi_val, delta_lo_val = meta_zb
     valid_rows_i32 = jnp.asarray(valid_rows, dtype=jnp.int32)
     atom_rows_i32 = jnp.asarray(atom_rows, dtype=jnp.int32)
     nbrs_b_i32 = jnp.asarray(nbrs_b, dtype=jnp.int32)
@@ -349,6 +394,7 @@ def mp_pair_frontend(
             sr_mean=np.float32(sr_mean_z),
             inv_sr_std=np.float32(inv_sr_std_z),
             srmin=np.float32(srmin_val),
+            srmax=np.float32(srmax_val),
             delta_hi=np.float32(delta_hi_val),
             delta_lo=np.float32(delta_lo_val),
             scale_zb=np.float32(scale_zb),
@@ -394,6 +440,7 @@ def mp_pair_frontend(
             sr_mean=np.float32(sr_mean_z),
             inv_sr_std=np.float32(inv_sr_std_z),
             srmin=np.float32(srmin_val),
+            srmax=np.float32(srmax_val),
             delta_hi=np.float32(delta_hi_val),
             delta_lo=np.float32(delta_lo_val),
             scale_zb=np.float32(scale_zb),
@@ -500,7 +547,7 @@ def mp_stage3_fused(
     if b_rows == 0 or int(nbrs_b.shape[1]) == 0:
         return jnp.zeros((b_rows, x_dim, e_dim), dtype=jnp.float32)
 
-    srmin_val, _srmax_val, delta_hi_val, delta_lo_val = meta_zb
+    srmin_val, srmax_val, delta_hi_val, delta_lo_val = meta_zb
     atom_rows_i32 = jnp.asarray(atom_rows, dtype=jnp.int32)
     nbrs_b_i32 = jnp.asarray(nbrs_b, dtype=jnp.int32)
     poly_f32 = jnp.asarray(poly_zb, dtype=jnp.float32)
@@ -530,6 +577,7 @@ def mp_stage3_fused(
             sr_mean=np.float32(sr_mean_z),
             inv_sr_std=np.float32(inv_sr_std_z),
             srmin=np.float32(srmin_val),
+            srmax=np.float32(srmax_val),
             delta_hi=np.float32(delta_hi_val),
             delta_lo=np.float32(delta_lo_val),
             scale_zb=np.float32(scale_zb),
@@ -575,6 +623,7 @@ def mp_stage3_fused(
             sr_mean=np.float32(sr_mean_z),
             inv_sr_std=np.float32(inv_sr_std_z),
             srmin=np.float32(srmin_val),
+            srmax=np.float32(srmax_val),
             delta_hi=np.float32(delta_hi_val),
             delta_lo=np.float32(delta_lo_val),
             scale_zb=np.float32(scale_zb),

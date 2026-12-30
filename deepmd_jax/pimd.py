@@ -44,6 +44,28 @@ def pack_neighbors(nbrs_nm, counts, use_mp):
         return _map_atoms(lambda n:neighbor_order(n,M,K),K,PSpec('atom'),MPOrder(PSpec('atom'),PSpec()))(n)
     return Neighbors(packed,[[order(n,padded[j]) for j,n in enumerate(row)] for row in packed] if use_mp else None)
 
+def mean_bead_potential(potential, positions, box, neighbors, batch_size):
+    """Average independent single-bead energies with bounded reverse-mode memory.
+
+    Each neighbor leaf has a leading bead axis. The single-bead potential
+    expects a singleton coordinate axis. Keep the common box differentiable
+    for the centroid-virial estimator.
+    """
+    def evaluate(inputs):
+        position, bead_neighbors = inputs
+        return potential(position[None], box, bead_neighbors)
+
+    inputs = positions, neighbors
+    if batch_size > 1 and batch_size >= len(positions):
+        energies = jax.vmap(evaluate)(inputs)
+    else:
+        # Rematerialize bead activations during the reverse pass. A scalar
+        # map must use None: even batch_size=1 introduces a vmap over FFI.
+        chunk = None if batch_size == 1 else batch_size
+        energies = jax.lax.map(jax.checkpoint(evaluate), inputs, batch_size=chunk)
+    return energies.mean()
+
+
 def apply_graphs(model, variables, coord_PN3, box_33, static_args, nbrs_nm):
     '''Evaluate independent graphs; average energies or restore atomic outputs.'''
     P = len(coord_PN3)
@@ -55,7 +77,7 @@ def apply_graphs(model, variables, coord_PN3, box_33, static_args, nbrs_nm):
         if model.params['atomic']:pred = pred.reshape((P,-1)+pred.shape[1:])
     return pred if model.params['atomic'] else pred.sum()/P
 
-def stack_typed_nbrs_per_bead(typed_nbr_fn, real_pos_PN3, box, n_bead):
+def stack_typed_nbrs_per_bead(typed_nbr_fn, real_pos_PN3, box, n_bead, *, minimum_knbr=None):
     '''Build one stacked TypedNeighborList covering all P beads.
 
     Allocates each bead with a shared knbr (the per-bead max), then uses
@@ -73,6 +95,8 @@ def stack_typed_nbrs_per_bead(typed_nbr_fn, real_pos_PN3, box, n_bead):
             knbr_shared = np.maximum(knbr_shared,typed_nbr_fn.allocate(real_pos_PN3[k],box=box).knbr).astype(int).tolist()
     finally:
         builtins.print = _orig_print
+    if minimum_knbr is not None:
+        knbr_shared = np.maximum(knbr_shared, minimum_knbr).astype(int).tolist()
     nbrs_0 = typed_nbr_fn.allocate(real_pos_PN3[0], box=box,
                                    knbr_override=knbr_shared)
     per_bead = [nbrs_0] + [
@@ -82,14 +106,38 @@ def stack_typed_nbrs_per_bead(typed_nbr_fn, real_pos_PN3, box, n_bead):
     return jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *per_bead)
 
 
-def force_stress(energy_fn, R, box, membership, **kwargs):
-    """Physical bead forces and centroid-virial strain derivatives."""
+def energy_force_stress(energy_fn, R, box, membership, **kwargs):
+    """Return mean potential, physical bead forces and centroid strain in one reverse pass."""
     n_bead = R.shape[0]
-    F, dUdV = _force_stress(lambda R, **kw: n_bead * energy_fn(R, **kw), R, box, membership, **kwargs)
-    R_uw = unwrap_across_beads(R, box)
-    dR_internal = R_uw - R_uw.mean(axis=0, keepdims=True)
-    internal_virial_axis = jnp.sum(dR_internal * F, axis=(0, 1))
-    return F, (dUdV + membership.T @ internal_virial_axis) / n_bead
+
+    def physical_energy(position, strain):
+        scale = 1.0 + membership @ strain
+        mean_energy = energy_fn(position, box=box, perturbation=scale, **kwargs)
+        # Differentiate the sum over beads; return the unscaled mean to the energy cache.
+        return n_bead * mean_energy, mean_energy
+
+    zero = jnp.zeros(membership.shape[1], dtype=R.dtype)
+    (_, potential), (gradient, virial) = jax.value_and_grad(
+        physical_energy, argnums=(0, 1), has_aux=True,
+    )(R, zero)
+    force = -gradient
+    return potential, force, _centroid_strain(R, box, membership, force, virial)
+
+
+def _centroid_strain(position, box, membership, force, virial):
+    """Remove internal bead motion from the total strain derivative."""
+    unwrapped = unwrap_across_beads(position, box)
+    internal = unwrapped - unwrapped.mean(axis=0, keepdims=True)
+    internal_virial = jnp.sum(internal * force, axis=(0, 1))
+    return (virial + membership.T @ internal_virial) / position.shape[0]
+
+
+def force_stress(energy_fn, R, box, membership, **kwargs):
+    """Use the original gradient-only graph for integrator kicks."""
+    force, virial = _force_stress(
+        lambda pos, **kw: R.shape[0] * energy_fn(pos, **kw), R, box, membership, **kwargs,
+    )
+    return force, _centroid_strain(R, box, membership, force, virial)
 
 
 def normal_mode_transform(n_bead, kT):

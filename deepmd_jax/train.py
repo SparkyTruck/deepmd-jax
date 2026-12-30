@@ -319,6 +319,7 @@ def train(
             subsets += val_data.get_flattened_data()
         print('# Building short-range dataset...', end='')
         tic_sr = time.time()
+        batch_cache = {}
         for subset in subsets:
             process_long_range_subset(subset,
                                     dplr_q_atoms,
@@ -327,7 +328,9 @@ def train(
                                     dplr_resolution,
                                     wc_model,
                                     wc_variables,
+                                    batch_cache=batch_cache,
                                     use_neighbor_list_when_possible=use_neighbor_list_when_possible)
+        batch_cache.clear()
         print(' Done. Time: %d s' % (time.time() - tic_sr))
 
     if init_model_path is None:
@@ -652,6 +655,7 @@ def test(
                                         mp=model.params.get('use_mp', False))
     if 'dplr' in model.params['type']:
         subsets = test_data.get_flattened_data()
+        batch_cache = {}
         for subset in subsets:
             process_long_range_subset(subset,
                                       model.params['dplr_q_atoms'],
@@ -659,7 +663,8 @@ def test(
                                       model.params['dplr_beta'],
                                       model.params['dplr_resolution'],
                                       *model.params['dplr_wannier_model_and_variables'],
-                                      keep_long_range=True)
+                                      keep_long_range=True, batch_cache=batch_cache)
+        batch_cache.clear()
 
     if model.params['type'] in ('energy', 'dplr'):
         evaluate_fn = model.energy_and_force
@@ -1094,52 +1099,150 @@ def _adjust_energy_bias(model, variables, data, bs):
     print('# Energy bias correction:', delta)
     return model
 
+def _preprocessing_variables(model, variables):
+    """Pack single-device Wannier heads without changing the checkpoint."""
+    config = model.params
+    if (type(model) is not DPModel or jax.device_count() != 1 or not config.get("atomic")
+            or config.get("type") != "atomic"
+            or "embedding_net_0" not in variables["params"]):
+        return variables
+
+    count = len(config["valid_types"])
+    selected = config["nsel"]
+    mp = config.get("use_mp", False)
+    packed = pack_type_params(variables["params"], count, mp, atomic=True, nsel=selected)
+    if mp:
+        # Normalization keys use trained-species positions; projections follow nsel order.
+        positions = [list(config["valid_types"]).index(t) for t in selected]
+        packed["atomic_layer_norms"] = jnp.stack([
+            variables["params"][f"layer_norm_{i}_{j}"] for i in positions for j in range(count)
+        ])
+    result = {"params": packed}
+    if config.get("is_compressed"):
+        tables = variables["compress_var"]
+        if mp:
+            # The final message network takes vector inputs and is never tabulated.
+            groups = []
+            start = 0
+            for size in (len(selected) * count, count ** 2, count ** 2):
+                entries = [tables[f"embedding_net_{i}"] for i in range(start, start + size)]
+                groups.append(jax.tree.map(lambda *arrays: jnp.stack(arrays), *entries))
+                start += size
+            result["message_tables"] = {str(i): group for i, group in enumerate(groups)}
+            return result
+        entries = [tables[f"embedding_net_{i}"] for i in range(len(selected) * count)]
+        result["wannier_tables"] = jax.tree.map(lambda *arrays: jnp.stack(arrays), *entries)
+    return result
+
+
 def process_long_range_subset(subset, dplr_q_atoms, dplr_q_wc, dplr_beta, dplr_resolution,
                               wc_model, wc_variables, keep_long_range=False,
-                              use_neighbor_list_when_possible=True):
+                              use_neighbor_list_when_possible=True, *, batch_cache=None):
     '''
         subtracting long range energy and force, keeping short range part only, for dplr models.
     '''
     data, type_idx, _ = subset.values()
+    assert_type_idx_in_valid_types(type_idx, wc_model.params["valid_types"])
+    if batch_cache is None:
+        batch_cache = {}
     lattice_args = compute_lattice_candidate(data['box'], wc_model.params['rcut'])
     type_idx = np.asarray(type_idx)
-    use_neighborlist = bool(use_neighbor_list_when_possible and
-                            len(lattice_args['lattice_cand']) == 1)
+    width = max(wc_model.params.get('embed_widths') or (64,))
+    if wc_model.params.get('use_mp'):
+        # Both moment networks and vector messages coexist during differentiation.
+        width = max(2 * width, 3 * max(wc_model.params['embedMP_widths']))
+    itemsize = max(4, data['coord'].dtype.itemsize, data['box'].dtype.itemsize)
+    budget = acceleration.inspect_device().available_vram_bytes // 4
+
+    # For small single-image MP systems the per-species contraction order is
+    # both faster and more accurate in FP32 than flattening all target blocks.
+    # Keep weights as runtime arguments to avoid constant-folding large tables.
+    one_image = len(lattice_args["lattice_cand"]) == 1
+    dtype = jax.dtypes.canonicalize_dtype(np.result_type(data["coord"].dtype, data["box"].dtype))
+    ordered_mp = (one_image and dtype == np.float32 and jax.device_count() == 1
+                  and wc_model.params.get("use_mp", False) and wc_model.params.get("type") == "atomic"
+                  and len(wc_model.params["valid_types"]) <= 2 and 8 * itemsize * len(type_idx) ** 2 * width <= budget)
+    # Above the small-cell regime, measure actual neighbor capacity even if
+    # dense MP fits in memory. Keep ordered contractions for dense systems.
+    probe_neighbors = not ordered_mp or len(type_idx) > 384
+    use_neighborlist = bool(use_neighbor_list_when_possible and one_image and probe_neighbors)
     type_count = tuple(np.bincount(type_idx, minlength=wc_model.params['ntypes']))
     max_nbrs = tuple(map(int, np.asarray(get_max_nbrs(data['coord'], data['box'],
         tuple(type_idx), type_count, wc_model.params['rcut'])))) if use_neighborlist else None
     if max_nbrs is not None and not neighborlist_is_efficient(
             max_nbrs, len(type_idx), wc_model.params.get('use_mp', False)):
         use_neighborlist, max_nbrs = False, None
+    if use_neighborlist:
+        ordered_mp = False
     lattice_args.update({'use_neighborlist': use_neighborlist,
                          'max_nbrs': max_nbrs})
     qatoms, qwc = dplr_charges(type_idx, dplr_q_atoms, dplr_q_wc,
                                wc_model.params['nsel'], wc_model.params['ntypes'])
     static_args = _get_static_args(type_idx, lattice_args)
 
-    def lr_energy(coord, box, Ngrid):
-        wc = wc_model.wc_predict(wc_variables, coord, box, static_args)
-        p3mlr_fn = get_p3mlr_fn(box, dplr_beta, Ngrid)
-        return p3mlr_fn(jnp.concatenate([coord, wc]), jnp.concatenate([qatoms, qwc]), box)
-    
-    @partial(jax.jit, static_argnums=(2,))
-    def lr_energy_and_force(coord, box, Ngrid):
-        e, negf = jax.value_and_grad(lr_energy)(coord, box, Ngrid)
-        return e, -negf
+    grouped_frames = {}
+    for frame_index, box in enumerate(data['box']):
+        grid = get_p3mlr_grid_size(box, dplr_beta, resolution=dplr_resolution)
+        grouped_frames.setdefault(grid, []).append(frame_index)
 
     if keep_long_range:
-        lr_energy_frames = []
-        lr_force_frames = []
-    for i in range(len(data['coord'])):
-        Ngrid = get_p3mlr_grid_size(data['box'][i], dplr_beta, resolution=dplr_resolution)
-        e_lr, f_lr = lr_energy_and_force(data['coord'][i], data['box'][i], Ngrid)
-        if keep_long_range:
-            lr_energy_frames.append(np.asarray(e_lr))
-            lr_force_frames.append(np.asarray(f_lr))
-        data['energy'][i] -= e_lr
-        data['force'][i] -= f_lr
-    if keep_long_range:
-        data['_dplr_long_range_energy'] = np.asarray(
-            lr_energy_frames, dtype=data['energy'].dtype).reshape(data['energy'].shape)
-        data['_dplr_long_range_force'] = np.asarray(
-            lr_force_frames, dtype=data['force'].dtype).reshape(data['force'].shape)
+        data['_dplr_long_range_energy'] = np.empty_like(data['energy'])
+        data['_dplr_long_range_force'] = np.empty_like(data['force'])
+
+    # Bound simultaneous descriptor activations and FFT workspaces. Leave room
+    # for differentiation, allocator fragmentation and other resident models.
+    pair_count = len(type_idx) * (sum(max_nbrs) if max_nbrs else len(type_idx) * lattice_args['lattice_max'])
+    charges = np.concatenate((qatoms, qwc))
+
+    if not ordered_mp:
+        wc_variables = _preprocessing_variables(wc_model, wc_variables)
+    # Keep tables as runtime operands. Autotuning one-shot grid specializations
+    # costs much more time than it saves over these short preprocessing runs.
+    options = {"xla_gpu_autotune_level": 0} if jax.default_backend() == "gpu" else None
+
+    def make_batch(grid, reference_box):
+        p3mlr = get_p3mlr_fn(reference_box, dplr_beta, grid)
+
+        def lr_energy(coord, box, variables):
+            wc = wc_model.wc_predict(variables, coord, box, static_args)
+            return p3mlr(jnp.concatenate((coord, wc)), jnp.asarray(charges), box)
+
+        energy_gradient = jax.value_and_grad(lr_energy)
+        if ordered_mp or not one_image:
+            def image_batch(coords, boxes, variables):
+                return jax.lax.map(lambda frame: energy_gradient(*frame, variables), (coords, boxes))
+
+            return jax.jit(image_batch, compiler_options=options)
+        return jax.jit(jax.vmap(energy_gradient, in_axes=(0, 0, None)), compiler_options=options)
+
+    for grid, frame_indices in grouped_frames.items():
+        # The box and model weights are dynamic operands. With an explicit
+        # grid, P3MLR does not specialize on the reference cell dimensions.
+        key = (id(wc_model), static_args, grid, float(dplr_beta), ordered_mp,
+               charges.dtype.str, charges.shape, charges.tobytes())
+        evaluate = batch_cache.get(key)
+        if evaluate is None:
+            evaluate = make_batch(grid, data['box'][frame_indices[0]])
+            # Bound retained executable families for heterogeneous datasets.
+            if len(batch_cache) >= 8:
+                batch_cache.pop(next(iter(batch_cache)))
+            batch_cache[key] = evaluate
+        frame_bytes = itemsize * (8 * pair_count * width + 32 * int(np.prod(grid)))
+        batch_size = min(16, len(frame_indices), max(1, budget // max(1, frame_bytes)))
+        for start in range(0, len(frame_indices), batch_size):
+            indices = frame_indices[start:start + batch_size]
+            # Repeat a valid frame to avoid compiling another shape for a short tail.
+            padded = indices + [indices[-1]] * (batch_size - len(indices))
+            energy, gradient = jax.device_get(evaluate(data['coord'][padded], data['box'][padded], wc_variables))
+            energy = energy[:len(indices)].reshape(data['energy'][indices].shape)
+            force = -gradient[:len(indices)]
+            # Match the original JAX subtraction even when host labels are
+            # float64 but the active JAX policy canonicalizes them to float32.
+            for key, correction in (('energy', energy), ('force', force)):
+                labels = data[key]
+                label_dtype = jax.dtypes.canonicalize_dtype(labels.dtype)
+                dtype = np.result_type(label_dtype, correction.dtype)
+                labels[indices] = np.subtract(labels[indices], correction, dtype=dtype)
+            if keep_long_range:
+                data['_dplr_long_range_energy'][indices] = energy
+                data['_dplr_long_range_force'][indices] = force

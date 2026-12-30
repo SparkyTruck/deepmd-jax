@@ -18,6 +18,18 @@ namespace ffi = xla::ffi;
 
 namespace {
 
+// Continue the endpoint tangent only beyond the final compression knot.
+// Reverse kernels evaluate the derivative at the same bounded argument.
+__device__ __forceinline__ float extend_quintic(
+    float value, float x, float excess, const float* coeff, int stride) {
+  if (excess <= 0.0f) return value;
+  float slope = __fmaf_rn(5.0f * coeff[0], x, 4.0f * coeff[stride]);
+  slope = __fmaf_rn(slope, x, 3.0f * coeff[2 * stride]);
+  slope = __fmaf_rn(slope, x, 2.0f * coeff[3 * stride]);
+  slope = __fmaf_rn(slope, x, coeff[4 * stride]);
+  return __fmaf_rn(excess, slope, value);
+}
+
 // Fixed-point scaling factors for deterministic 64-bit integer atomic accumulation.
 // 2^32 gives ~2.3e-10 eV/A force resolution up to +-2.1e9 eV/A.
 // 2^34 gives ~5.8e-11 e charge-grid resolution up to +-5.3e8 e.
@@ -163,6 +175,7 @@ __global__ void __launch_bounds__(64, 8) compressed_embed_fwd_kernel(
   __shared__ unsigned active_masks[2];
   __shared__ int64_t sh_coeff_base[64];
   __shared__ float sh_x0[64];
+  __shared__ float sh_excess[64];
   __shared__ float sh_env[64][kXDim];
 
   int32_t atom_i = center_rows[c_idx];
@@ -227,14 +240,22 @@ __global__ void __launch_bounds__(64, 8) compressed_embed_fwd_kernel(
               float delta_hi = table_meta[4 * pair_id + 2];
               float delta_lo = table_meta[4 * pair_id + 3];
 
-              float x_rel = u_val - srmin;
+              sh_excess[slot] = fmaxf(u_val - srmax, 0.0f);
+              float x_rel = fminf(u_val, srmax) - srmin;
               int32_t bin = static_cast<int32_t>(x_rel / delta_hi);
               if (bin < 0) bin = 0;
               if (bin >= ngrids) bin = ngrids - 1;
               float x0 = __fmaf_rn(-static_cast<float>(bin), delta_hi, x_rel)
                          - static_cast<float>(bin) * delta_lo;
-              if (strict_bounds && (u_val < srmin || u_val > srmax)) {
-                x0 = nanf("");
+              // Absorb 1-2 ULP float rounding just below srmin near r = rcut; only flag truly out-of-range inputs.
+              if (u_val < srmin) {
+                const float srmin_tol = 4.0f * 1.1920929e-07f * fmaxf(1.0f, fabsf(srmin));
+                if (u_val >= srmin - srmin_tol) {
+                  bin = 0;
+                  x0 = 0.0f;
+                } else if (strict_bounds) {
+                  x0 = nanf("");
+                }
               }
 
               sh_coeff_base[slot] = (static_cast<int64_t>(pair_id) * ngrids + bin) * (6 * w_dim);
@@ -281,6 +302,7 @@ __global__ void __launch_bounds__(64, 8) compressed_embed_fwd_kernel(
           p = __fmaf_rn(p, x0, c3);
           p = __fmaf_rn(p, x0, c4);
           p = __fmaf_rn(p, x0, c5);
+          p = extend_quintic(p, x0, sh_excess[v], c_ptr, w_dim);
 
           #pragma unroll
           for (int k = 0; k < kXDim; ++k) {
@@ -338,6 +360,7 @@ __global__ void __launch_bounds__(64, 6) compressed_embed_bwd_kernel(
   __shared__ int32_t sh_orig_j[64];
   __shared__ int64_t sh_coeff_base[64];
   __shared__ float sh_x0[64];
+  __shared__ float sh_excess[64];
   __shared__ float sh_ux[64];
   __shared__ float sh_uy[64];
   __shared__ float sh_uz[64];
@@ -414,14 +437,22 @@ __global__ void __launch_bounds__(64, 6) compressed_embed_bwd_kernel(
             float delta_hi = table_meta[4 * pair_id + 2];
             float delta_lo = table_meta[4 * pair_id + 3];
 
-            float x_rel = u_val - srmin;
+            sh_excess[slot] = fmaxf(u_val - srmax, 0.0f);
+            float x_rel = fminf(u_val, srmax) - srmin;
             int32_t bin = static_cast<int32_t>(x_rel / delta_hi);
             if (bin < 0) bin = 0;
             if (bin >= ngrids) bin = ngrids - 1;
             float x0 = __fmaf_rn(-static_cast<float>(bin), delta_hi, x_rel)
                        - static_cast<float>(bin) * delta_lo;
-            if (strict_bounds && (u_val < srmin || u_val > srmax)) {
-              x0 = nanf("");
+            // Absorb 1-2 ULP float rounding just below srmin near r = rcut; only flag truly out-of-range inputs.
+            if (u_val < srmin) {
+              const float srmin_tol = 4.0f * 1.1920929e-07f * fmaxf(1.0f, fabsf(srmin));
+              if (u_val >= srmin - srmin_tol) {
+                bin = 0;
+                x0 = 0.0f;
+              } else if (strict_bounds) {
+                x0 = nanf("");
+              }
             }
 
             float ux = dx * inv_r;
@@ -489,6 +520,7 @@ __global__ void __launch_bounds__(64, 6) compressed_embed_bwd_kernel(
         p = __fmaf_rn(p, x0, c3);
         p = __fmaf_rn(p, x0, c4);
         p = __fmaf_rn(p, x0, c5);
+        p = extend_quintic(p, x0, sh_excess[v], c_ptr, w_dim);
 
         float dp = __fmaf_rn(5.0f * c0, x0, 4.0f * c1);
         dp = __fmaf_rn(dp, x0, 3.0f * c2);
@@ -766,6 +798,7 @@ __global__ void __launch_bounds__(128, 4) mp_frontend_fwd_kernel(
     float sr_mean,
     float inv_sr_std,
     float srmin,
+    float srmax,
     float delta_hi,
     float delta_lo,
     float scale_zb,
@@ -850,7 +883,8 @@ __global__ void __launch_bounds__(128, 4) mp_frontend_fwd_kernel(
     }
   }
 
-  float x_rel = u_val - srmin;
+  const float excess = fmaxf(u_val - srmax, 0.0f);
+  float x_rel = fminf(u_val, srmax) - srmin;
   int32_t bin = static_cast<int32_t>(x_rel / delta_hi);
   if (bin < 0) bin = 0;
   if (bin >= ngrids) bin = ngrids - 1;
@@ -873,6 +907,7 @@ __global__ void __launch_bounds__(128, 4) mp_frontend_fwd_kernel(
     direct_e = __fmaf_rn(direct_e, x0, c3);
     direct_e = __fmaf_rn(direct_e, x0, c4);
     direct_e = __fmaf_rn(direct_e, x0, c5);
+    direct_e = extend_quintic(direct_e, x0, excess, poly_bin + e, e_dim);
 
     float sv0 = svc_ptr[0 * e_dim + e] + svt_ptr[0 * e_dim + e];
     float sv1 = svc_ptr[1 * e_dim + e] + svt_ptr[1 * e_dim + e];
@@ -911,6 +946,7 @@ __global__ void __launch_bounds__(128, 4) mp_frontend_bwd_kernel(
     float sr_mean,
     float inv_sr_std,
     float srmin,
+    float srmax,
     float delta_hi,
     float delta_lo,
     float scale_zb,
@@ -967,7 +1003,7 @@ __global__ void __launch_bounds__(128, 4) mp_frontend_bwd_kernel(
     float r3y = kSqrt3 * s * uy;
     float r3z = kSqrt3 * s * uz;
 
-    float x_rel = u_val - srmin;
+    float x_rel = fminf(u_val, srmax) - srmin;
     int32_t bin = static_cast<int32_t>(x_rel / delta_hi);
     if (bin < 0) bin = 0;
     if (bin >= ngrids) bin = ngrids - 1;
@@ -1129,6 +1165,7 @@ ffi::Error MpFrontendFwdImpl(
     float sr_mean,
     float inv_sr_std,
     float srmin,
+    float srmax,
     float delta_hi,
     float delta_lo,
     float scale_zb,
@@ -1153,7 +1190,7 @@ ffi::Error MpFrontendFwdImpl(
         poly_zb.typed_data(), bias0_zb.typed_data(),
         act0_out->typed_data(), env_x_out->typed_data(),
         n_atoms, b_rows, m_cap, ngrids, e_dim,
-        sr_mean, inv_sr_std, srmin, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+        sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
   } else if (x_dim == 4) {
     mp_frontend_fwd_kernel<false><<<grid, 128, 0, stream>>>(
         coord.typed_data(), box_33.typed_data(), spatial_perm.typed_data(),
@@ -1162,7 +1199,7 @@ ffi::Error MpFrontendFwdImpl(
         poly_zb.typed_data(), bias0_zb.typed_data(),
         act0_out->typed_data(), env_x_out->typed_data(),
         n_atoms, b_rows, m_cap, ngrids, e_dim,
-        sr_mean, inv_sr_std, srmin, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+        sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
   } else {
     return ffi::Error::InvalidArgument("x_dim must be 4 or 10.");
   }
@@ -1188,6 +1225,7 @@ ffi::Error MpFrontendBwdImpl(
     float sr_mean,
     float inv_sr_std,
     float srmin,
+    float srmax,
     float delta_hi,
     float delta_lo,
     float scale_zb,
@@ -1249,7 +1287,7 @@ ffi::Error MpFrontendBwdImpl(
         act0_saved.typed_data(), grad_act0.typed_data(), grad_env_x.typed_data(),
         grad_sv_center_zb->typed_data(), grad_sv_target_z->typed_data(),
         gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, e_dim,
-        sr_mean, inv_sr_std, srmin, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+        sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
   };
   if (e_dim == 64) {
     if (x_dim == 10) launch(std::true_type{}, std::integral_constant<int, 64>{});
@@ -1485,6 +1523,7 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_fwd_kernel(
     float sr_mean,
     float inv_sr_std,
     float srmin,
+    float srmax,
     float delta_hi,
     float delta_lo,
     float scale_zb,
@@ -1645,7 +1684,8 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_fwd_kernel(
           float r3y = kSqrt3 * sp * s_uy[g][idx];
           float r3z = kSqrt3 * sp * s_uz[g][idx];
 
-          float x_rel = s_u[g][idx] - srmin;
+          const float excess = fmaxf(s_u[g][idx] - srmax, 0.0f);
+          float x_rel = fminf(s_u[g][idx], srmax) - srmin;
           int32_t bin = static_cast<int32_t>(x_rel / delta_hi);
           if (bin < 0) bin = 0;
           if (bin >= ngrids) bin = ngrids - 1;
@@ -1658,6 +1698,7 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_fwd_kernel(
           direct_e = __fmaf_rn(direct_e, x0, __ldg(&poly_bin[3 * kEDim]));
           direct_e = __fmaf_rn(direct_e, x0, __ldg(&poly_bin[4 * kEDim]));
           direct_e = __fmaf_rn(direct_e, x0, __ldg(&poly_bin[5 * kEDim]));
+          direct_e = extend_quintic(direct_e, x0, excess, poly_bin, kEDim);
 
           const float* svt_ptr = sv_target_z + static_cast<int64_t>(nbr_j) * (4 * kEDim) + e;
           float sv0 = svc0 + __ldg(&svt_ptr[0 * kEDim]);
@@ -1809,6 +1850,7 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
     float sr_mean,
     float inv_sr_std,
     float srmin,
+    float srmax,
     float delta_hi,
     float delta_lo,
     float scale_zb,
@@ -2000,7 +2042,8 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
           float r3y = kSqrt3 * sp * s_uy[g][idx];
           float r3z = kSqrt3 * sp * s_uz[g][idx];
 
-          float x_rel = s_u[g][idx] - srmin;
+          const float excess = fmaxf(s_u[g][idx] - srmax, 0.0f);
+          float x_rel = fminf(s_u[g][idx], srmax) - srmin;
           int32_t bin = static_cast<int32_t>(x_rel / delta_hi);
           if (bin < 0) bin = 0;
           if (bin >= ngrids) bin = ngrids - 1;
@@ -2015,6 +2058,7 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
           direct_e = __fmaf_rn(direct_e, x0, __ldg(&poly_bin[3 * kEDim]));
           direct_e = __fmaf_rn(direct_e, x0, __ldg(&poly_bin[4 * kEDim]));
           direct_e = __fmaf_rn(direct_e, x0, __ldg(&poly_bin[5 * kEDim]));
+          direct_e = extend_quintic(direct_e, x0, excess, poly_bin, kEDim);
 
           const float* svt_ptr = sv_target_z + static_cast<int64_t>(nbr_j) * (4 * kEDim) + e;
           float sv0 = svc0 + __ldg(&svt_ptr[0 * kEDim]);
@@ -2410,6 +2454,7 @@ ffi::Error MpStage3FwdImpl(
     float sr_mean,
     float inv_sr_std,
     float srmin,
+    float srmax,
     float delta_hi,
     float delta_lo,
     float scale_zb,
@@ -2443,7 +2488,7 @@ ffi::Error MpStage3FwdImpl(
           sv_center_zb.typed_data(), sv_target_z.typed_data(), poly_zb.typed_data(),
           kernels_zb.typed_data(), biases_zb.typed_data(), dts_zb.typed_data(),
           acc_out->typed_data(), n_atoms, b_rows, m_cap, ngrids, num_hidden,
-          sr_mean, inv_sr_std, srmin, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+          sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
     } else if (x_dim == 4) {
       mp_stage3_fwd_kernel<false, 64><<<blocks, 128, 0, stream>>>(
           coord.typed_data(), box_33.typed_data(), spatial_perm.typed_data(),
@@ -2451,7 +2496,7 @@ ffi::Error MpStage3FwdImpl(
           sv_center_zb.typed_data(), sv_target_z.typed_data(), poly_zb.typed_data(),
           kernels_zb.typed_data(), biases_zb.typed_data(), dts_zb.typed_data(),
           acc_out->typed_data(), n_atoms, b_rows, m_cap, ngrids, num_hidden,
-          sr_mean, inv_sr_std, srmin, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+          sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
     } else {
       return ffi::Error::InvalidArgument("x_dim must be 4 or 10.");
     }
@@ -2464,7 +2509,7 @@ ffi::Error MpStage3FwdImpl(
           sv_center_zb.typed_data(), sv_target_z.typed_data(), poly_zb.typed_data(),
           kernels_zb.typed_data(), biases_zb.typed_data(), dts_zb.typed_data(),
           acc_out->typed_data(), n_atoms, b_rows, m_cap, ngrids, num_hidden,
-          sr_mean, inv_sr_std, srmin, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+          sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
     } else if (x_dim == 4) {
       mp_stage3_fwd_kernel<false, 32><<<blocks, 128, 0, stream>>>(
           coord.typed_data(), box_33.typed_data(), spatial_perm.typed_data(),
@@ -2472,7 +2517,7 @@ ffi::Error MpStage3FwdImpl(
           sv_center_zb.typed_data(), sv_target_z.typed_data(), poly_zb.typed_data(),
           kernels_zb.typed_data(), biases_zb.typed_data(), dts_zb.typed_data(),
           acc_out->typed_data(), n_atoms, b_rows, m_cap, ngrids, num_hidden,
-          sr_mean, inv_sr_std, srmin, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+          sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
     } else {
       return ffi::Error::InvalidArgument("x_dim must be 4 or 10.");
     }
@@ -2502,6 +2547,7 @@ ffi::Error MpStage3BwdImpl(
     float sr_mean,
     float inv_sr_std,
     float srmin,
+    float srmax,
     float delta_hi,
     float delta_lo,
     float scale_zb,
@@ -2572,7 +2618,7 @@ ffi::Error MpStage3BwdImpl(
           grad_acc_out.typed_data(),
           grad_sv_center_zb->typed_data(), grad_sv_target_z->typed_data(),
           gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, num_hidden, w2_t_slice,
-          sr_mean, inv_sr_std, srmin, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+          sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
     } else if (x_dim == 4) {
       mp_stage3_bwd_kernel<false, 64><<<blocks, 128, 0, stream>>>(
           coord.typed_data(), box_33.typed_data(), spatial_perm.typed_data(),
@@ -2582,7 +2628,7 @@ ffi::Error MpStage3BwdImpl(
           grad_acc_out.typed_data(),
           grad_sv_center_zb->typed_data(), grad_sv_target_z->typed_data(),
           gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, num_hidden, w2_t_slice,
-          sr_mean, inv_sr_std, srmin, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+          sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
     } else {
       return ffi::Error::InvalidArgument("x_dim must be 4 or 10.");
     }
@@ -2597,7 +2643,7 @@ ffi::Error MpStage3BwdImpl(
           grad_acc_out.typed_data(),
           grad_sv_center_zb->typed_data(), grad_sv_target_z->typed_data(),
           gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, num_hidden, w2_t_slice,
-          sr_mean, inv_sr_std, srmin, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+          sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
     } else if (x_dim == 4) {
       mp_stage3_bwd_kernel<false, 32><<<blocks, 128, 0, stream>>>(
           coord.typed_data(), box_33.typed_data(), spatial_perm.typed_data(),
@@ -2607,7 +2653,7 @@ ffi::Error MpStage3BwdImpl(
           grad_acc_out.typed_data(),
           grad_sv_center_zb->typed_data(), grad_sv_target_z->typed_data(),
           gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, num_hidden, w2_t_slice,
-          sr_mean, inv_sr_std, srmin, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+          sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
     } else {
       return ffi::Error::InvalidArgument("x_dim must be 4 or 10.");
     }
@@ -2706,6 +2752,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<float>("sr_mean")
         .Attr<float>("inv_sr_std")
         .Attr<float>("srmin")
+        .Attr<float>("srmax")
         .Attr<float>("delta_hi")
         .Attr<float>("delta_lo")
         .Attr<float>("scale_zb")
@@ -2737,6 +2784,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<float>("sr_mean")
         .Attr<float>("inv_sr_std")
         .Attr<float>("srmin")
+        .Attr<float>("srmax")
         .Attr<float>("delta_hi")
         .Attr<float>("delta_lo")
         .Attr<float>("scale_zb")
@@ -2799,6 +2847,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<float>("sr_mean")
         .Attr<float>("inv_sr_std")
         .Attr<float>("srmin")
+        .Attr<float>("srmax")
         .Attr<float>("delta_hi")
         .Attr<float>("delta_lo")
         .Attr<float>("scale_zb")
@@ -2830,6 +2879,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<float>("sr_mean")
         .Attr<float>("inv_sr_std")
         .Attr<float>("srmin")
+        .Attr<float>("srmax")
         .Attr<float>("delta_hi")
         .Attr<float>("delta_lo")
         .Attr<float>("scale_zb")

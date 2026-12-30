@@ -153,6 +153,15 @@ def _dense_dot(a, b, dnums, precision=None, **kwargs):
 
 Dense = partial(nn.Dense, dot_general=_dense_dot)
 
+def endpoint_slope(coefficients, width):
+    """Return the first derivative at the upper edge of each final quintic interval."""
+    offset = jnp.asarray(width)[..., None]
+    slope = 5 * coefficients[..., 0, :]
+    for degree in range(1, 5):
+        slope = slope * offset + (5 - degree) * coefficients[..., degree, :]
+    return slope
+
+
 def embedding_polynomial(x_nm, coeff_nm6W):
     x_nm = x_nm.astype(jnp.result_type(x_nm, coeff_nm6W))
     return lax.polynomial(x_nm[...,None], [coeff_nm6W[...,i,:] for i in range(5,-1,-1)])
@@ -212,9 +221,14 @@ class embedding_net(nn.Module):
             Ngrids = poly_coeff.shape[0]
             delta = (srmax - srmin) / Ngrids
             values = x[..., 0]
-            x = values - srmin
-            idx = (x / delta).astype(int)
+            # Beyond the last knot, continue its tangent rather than its quintic.
+            bounded = jnp.where(values > srmax, srmax, values)
+            excess = values - bounded
+            x = bounded - srmin
+            idx = jnp.clip((x / delta).astype(int), 0, Ngrids - 1)
             x0 = x - idx * delta
+            endpoint = (srmax - srmin) - (Ngrids - 1) * delta
+            slope = endpoint_slope(poly_coeff[-1], endpoint)
             if MEM_CAP is not None and reducer is not None:
                 Nchunks = int(poly_coeff.shape[-1] * x.nbytes / (jax.device_count() * MEM_CAP) + 1)
                 print('# Low memory mode enabled with Nchunks =', Nchunks)
@@ -222,15 +236,17 @@ class embedding_net(nn.Module):
                 idx = jnp.pad(idx,((0,pad),(0,0))).reshape(Nchunks, -1, idx.shape[1])
                 x0 = jnp.pad(x0,((0,pad),(0,0))).reshape(Nchunks, -1, x0.shape[1])
                 reducer = jnp.pad(reducer,((0,pad),(0,0),(0,0))).reshape(Nchunks, -1, reducer.shape[1], reducer.shape[2])
+                excess = jnp.pad(excess, ((0, pad), (0, 0))).reshape(x0.shape)
+
                 def body(inputs):
-                    idx, x0, reducer = inputs
+                    idx, x0, reducer, excess = inputs
                     coeff = poly_coeff[idx]
-                    embed = embedding_polynomial(x0, coeff)
+                    embed = embedding_polynomial(x0, coeff) + excess[..., None] * slope
                     return embedding_accumulate(reducer, embed)
-                return lax.map(body, [idx,x0,reducer]).reshape(-1,reducer.shape[-2],poly_coeff.shape[-1])[:x.shape[0]]
+                return lax.map(body, [idx, x0, reducer, excess]).reshape(-1,reducer.shape[-2],poly_coeff.shape[-1])[:x.shape[0]]
             else:
                 coeff = poly_coeff[idx]
-                embed = embedding_polynomial(x0, coeff)
+                embed = embedding_polynomial(x0, coeff) + excess[..., None] * slope
                 return embedding_accumulate(reducer, embed) if reducer is not None else embed
 
 class fitting_net(nn.Module):

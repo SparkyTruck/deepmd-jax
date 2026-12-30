@@ -206,10 +206,6 @@ class Simulation:
                     "Path-integral MD (n_bead > 1) currently supports routine='NVT' or 'NPT'.")
             if fixed_indices is not None:
                 raise NotImplementedError("fixed_indices is not supported with n_bead > 1.")
-            if len(model_deviation_paths) > 0:
-                raise NotImplementedError("model_deviation_paths is not supported with n_bead > 1.")
-            if remove_com_motion:
-                raise NotImplementedError("remove_com_motion is not supported with n_bead > 1.")
             # Accept (N,3) -> replicate to (P,N,3); or (P,N,3) used verbatim.
             if initial_position.ndim == 2:
                 initial_position = jnp.broadcast_to(
@@ -283,6 +279,14 @@ class Simulation:
             self._all_submodels.append(m)
             if m.params['type'] == 'dplr':
                 self._all_submodels.append(m.params['dplr_wannier_model_and_variables'][0])
+        if self._is_pimd and self._deviation_models:
+            # All consumers share a typed neighbor cache in the primary species order.
+            for submodel in self._all_submodels:
+                if submodel.params["ntypes"] != len(self._type_count):
+                    raise ValueError("PIMD deviation models must share the same type count.")
+                species = submodel.params.get("chemical_types")
+                if species is not None and ct is not None and not np.array_equal(species, ct):
+                    raise ValueError("PIMD deviation models must share the same species order.")
         self._rcut = max(m.params['rcut'] for m in self._all_submodels)
         self._sort_neighbors = any(m.params.get('use_mp', False) for m in self._all_submodels)
         self._remove_com_motion = remove_com_motion
@@ -380,61 +384,36 @@ class Simulation:
         mass_init = self._mass * MASS_UNIT_CONVERSION
         rng_key = jax.random.PRNGKey(seed)
 
-        if not self._is_pimd and "NPT" not in self._routine:
-            zero_init_fn, _ = self._routine_fn(
-                lambda r, **kw: jnp.zeros_like(r),
-                self._shift_fn,
-                self._dt,
-                **self._routine_args,
-            )
-            base_state = jax.jit(zero_init_fn)(
-                rng_key,
-                initial_position,
-                mass=mass_init,
-                kT=kT_init,
-                nbrs_nm=self._nbrs_nm,
-                box=self._initial_box,
-            )
-            pe, force = self._jitted_energy_and_force(initial_position, self._initial_box, self._nbrs_nm)
-            self._state = base_state.set(force=force)
-            self._cached_potential = pe
-        elif not self._is_pimd and "NPT" in self._routine:
-            zero_init_fn, _ = self._routine_fn(
-                lambda r, **kw: jnp.zeros((), dtype=r.dtype),
-                self._shift_fn,
-                self._dt,
-                **self._routine_args,
-            )
-            base_state = jax.jit(zero_init_fn)(
-                rng_key,
-                initial_position,
-                mass=mass_init,
-                kT=kT_init,
-                nbrs_nm=self._nbrs_nm,
-                box=self._initial_box,
-            )
+        # Initialize only the integrator state. The reusable evaluator below supplies
+        # the first physical force (and NPT virial) without compiling a throwaway potential.
+        is_npt = "NPT" in self._routine
+        if is_npt or self._is_pimd:
+            # PIMD and barostats differentiate scalar energies, even at initialization.
+            def zero_potential(position, **kwargs):
+                return jnp.zeros((), dtype=position.dtype)
+        else:
+            def zero_potential(position, **kwargs):
+                return jnp.zeros_like(position)
+
+        zero_init_fn, _ = self._routine_fn(zero_potential, self._shift_fn, self._dt, **self._routine_args)
+        base_state = jax.jit(zero_init_fn)(
+            rng_key, initial_position, mass=mass_init, kT=kT_init,
+            nbrs_nm=self._nbrs_nm, box=self._initial_box,
+        )
+        if is_npt:
             pe, force, dudv = self._jitted_energy_force_stress(initial_position, self._initial_box, self._nbrs_nm)
             self._state = base_state.set(force=force, dUdV=dudv)
-            self._cached_potential = pe
         else:
-            self._state = jax.jit(self._init_fn)(
-                rng_key,
-                initial_position,
-                mass=mass_init,
-                kT=kT_init,
-                nbrs_nm=self._nbrs_nm,
-                box=self._initial_box,
-            )
-            pe, _ = self._jitted_energy_and_force(initial_position, self._initial_box, self._nbrs_nm)
-            self._cached_potential = pe
+            pe, force = self._jitted_energy_and_force(initial_position, self._initial_box, self._nbrs_nm)
+            self._state = base_state.set(force=force)
+        self._cached_potential = pe
 
         if initial_velocity is not None:
             self.setVelocity(initial_velocity)
 
     def _can_fuse_environment(self) -> bool:
         return (
-            not self._is_pimd
-            and bool(self._static_args["use_neighbor_list"])
+            bool(self._static_args["use_neighbor_list"])
             and len(self._static_args["lattice"]["lattice_cand"]) == 1
             and jax.device_count() == 1
         )
@@ -444,7 +423,15 @@ class Simulation:
         can_fuse = self._can_fuse_environment() and capacities is not None
         device = jax.devices()[0]
         plans = {}
+        primary_submodels = [self._model]
+        if self._model.params["type"] == "dplr":
+            primary_submodels.append(self._model.params["dplr_wannier_model_and_variables"][0])
+        primary_ids = {id(model) for model in primary_submodels}
         for submodel in self._all_submodels:
+            # Uncompressed PIMD ensemble members can lack the fused parameter layout.
+            # In particular, the primary SR/WC overrides must not force them into it.
+            native_deviation = (self._is_pimd and id(submodel) not in primary_ids
+                                and not submodel.params.get("is_compressed", False))
             plans[id(submodel)] = acceleration.select_submodel_plan(
                 self._requested_potential_layout,
                 submodel.params,
@@ -455,22 +442,26 @@ class Simulation:
                 use_cuda_ffi=self._use_cuda_ffi,
                 use_cuda_mp=self._use_cuda_mp,
                 ffi_available=self._ffi_available,
-                can_fuse=can_fuse,
+                can_fuse=can_fuse and not native_deviation,
                 sr_layout_override=self._sr_layout,
                 atomic_layout_override=self._atomic_layout,
                 allow_cuda_stage3=self._use_cuda_stage3,
+                native_copies=self._n_bead * len(self._all_submodels) if self._is_pimd else 1,
             )
         self._submodel_plans = plans
         self._any_fused = any(p.layout == "fused" for p in plans.values())
         self._any_native = any(p.layout == "native" for p in plans.values())
+        self._bead_batch_size = 1
+        if self._is_pimd and self._any_fused:
+            self._bead_batch_size = acceleration.pimd_batch_size(
+                self._n_bead, self._all_submodels, plans, self._natoms,
+                self._position_dtype, self._current_box, device,
+            )
         self._need_mp_order = any(
             plans[id(m)].layout == "native" and bool(m.params.get("use_mp", False))
             for m in self._all_submodels
         )
-        primary_submodels = [self._model]
-        if self._model.params["type"] == "dplr":
-            primary_submodels.append(self._model.params["dplr_wannier_model_and_variables"][0])
-        primary_layouts = {plans[id(m)].layout for m in primary_submodels}
+        primary_layouts = {plans[key].layout for key in primary_ids}
         if primary_layouts == {"fused"}:
             self._potential_layout = "fused"
         elif primary_layouts == {"native"}:
@@ -541,10 +532,17 @@ class Simulation:
             )(coord)
             return val, -grad
 
-        self._jitted_energy_and_force = jax.jit(_energy_and_force, out_shardings=(PSpec(), PSpec()))
+        # JAX hoists multi-MB tables into runtime arguments. On the CUDA
+        # descriptor path, tuning the remaining small matrix products costs
+        # more than compiling the full step. Limit this to top-level MD JITs.
+        self._md_compile_options = acceleration.md_compiler_options()
+
+        self._jitted_energy_and_force = jax.jit(
+            _energy_and_force, out_shardings=(PSpec(), PSpec()), compiler_options=self._md_compile_options,
+        )
         self._jitted_force_fn = jax.jit(
             lambda coord, box, nbrs_nm: self._force_fn(coord, box=box, nbrs_nm=nbrs_nm),
-            out_shardings=PSpec(),
+            out_shardings=PSpec(), compiler_options=self._md_compile_options,
         )
 
         if "NPT" in self._routine:
@@ -552,11 +550,9 @@ class Simulation:
 
             def _energy_force_stress(coord, box, nbrs_nm):
                 if self._is_pimd:
-                    pe = self._energy_fn(coord, box=box, nbrs_nm=nbrs_nm)
-                    f_arr, dudv = _pimd.force_stress(
+                    return _pimd.energy_force_stress(
                         self._energy_fn, coord, box, membership=membership_dev, nbrs_nm=nbrs_nm
                     )
-                    return pe, f_arr, dudv
 
                 def u_fn(pos_in, eps_in):
                     return self._energy_fn(
@@ -571,7 +567,8 @@ class Simulation:
                 return pe, -g_pos, g_eps
 
             self._jitted_energy_force_stress = jax.jit(
-                _energy_force_stress, out_shardings=(PSpec(), PSpec(), PSpec())
+                _energy_force_stress, out_shardings=(PSpec(), PSpec(), PSpec()),
+                compiler_options=self._md_compile_options,
             )
         else:
             self._jitted_energy_force_stress = None
@@ -581,7 +578,7 @@ class Simulation:
             return iso_pressure(self._energy_fn, state.position, box, self._natoms, kT,
                                 nbrs_nm=nbrs_nm) / PRESS_UNIT_CONVERSION
         self._pressure_fn = pressure_fn
-        self._jitted_pressure_fn = jax.jit(pressure_fn)
+        self._jitted_pressure_fn = jax.jit(pressure_fn, compiler_options=self._md_compile_options)
         self._deviation_energy_fns = [self._get_energy_fn(m) for m in self._deviation_models]
         self._init_fn, self._apply_fn = self._routine_fn(self._energy_fn,
                                                          self._shift_fn,
@@ -740,6 +737,11 @@ class Simulation:
             ).astype(np.int32)
             nsel_idx_dev = jax.device_put(jnp.asarray(nsel_indices_np, dtype=jnp.int32))
 
+        # Bind this generation of plans to its matching neighbor cache. Reallocation
+        # rebuilds every energy function, including the deviation reporters.
+        bead_batch_size = self._bead_batch_size
+        needs_spatial = sr_fast_fn is not None or wc_fast_fn is not None
+
         def potential(coord, box, nbrs_nm):
             use_sr_fast = sr_fast_fn is not None and nbrs_nm is not None
             use_wc_fast = is_dplr and wc_fast_fn is not None and nbrs_nm is not None
@@ -797,7 +799,13 @@ class Simulation:
                 coord = jax.lax.with_sharding_constraint(coord, PSpec())
                 box = jax.lax.with_sharding_constraint(box, PSpec())
 
-            return potential(coord if coord.ndim==3 else coord[None],box,nbrs_nm)
+            if self._is_pimd and nbrs_nm is not None and nbrs_nm.flat_idx is not None:
+                # A spatial cache has local indices per bead, even for a native-only
+                # deviation member. A native-only cache instead indexes the full ring.
+                if not needs_spatial:
+                    nbrs_nm = _pimd.Neighbors(nbrs_nm.idx_nm, nbrs_nm.order_nm)
+                return _pimd.mean_bead_potential(potential, coord, box, nbrs_nm, bead_batch_size)
+            return potential(coord if coord.ndim == 3 else coord[None], box, nbrs_nm)
 
         return energy_fn
 
@@ -910,7 +918,8 @@ class Simulation:
                     self._reporters["Invariant"] = _pimd_npt_invariant
         if self._deviation_energy_fns:
             self._reporters["Model_Devi"] = lambda state, nbrs_nm: jnp.array([
-                -jax.grad(fn)(
+                # Model_Devi is a physical force spread, not the gradient of <V>/P.
+                -self._n_bead * jax.grad(fn)(
                     state.position,
                     box=state.box if "NPT" in self._routine else self._initial_box,
                     nbrs_nm=nbrs_nm,
@@ -1017,11 +1026,20 @@ class Simulation:
                                                  self._neighbor_buffer_ratio,
                                                  mask_self=len(self._static_args['lattice']['lattice_cand']) == 1)
         pos = self._state.position if position is None else position
+        minimum_knbr = None
+        if self._is_pimd and self._error_code & 2 and self._typed_nbrs is not None:
+            # Replay begins from the last safe state. Re-measuring there can give
+            # the same capacity forever, especially for a newly entering species.
+            previous = np.asarray(self._typed_nbrs.knbr)
+            minimum_knbr = np.minimum(previous + np.maximum(1, previous // 5), self._type_count + 1)
         self._typed_nbrs = _pimd.stack_typed_nbrs_per_bead(
-            self._typed_nbr_fn,pos if pos.ndim==3 else pos[None],self._current_box,self._n_bead)
+            self._typed_nbr_fn, pos if pos.ndim == 3 else pos[None], self._current_box, self._n_bead,
+            minimum_knbr=minimum_knbr,
+        )
         # Use a list only if padded neighbors per atom are below half the atoms.
         max_neighbors = max(sum(n.shape[-1] for n in row) for row in self._typed_nbrs.nbrs_nm.idx_nm)
-        if max_neighbors >= self._natoms / 2:
+        if max_neighbors >= self._natoms / 2 or (self._is_pimd and bool(jnp.any(self._typed_nbrs.did_buffer_overflow))):
+            # Never evaluate the first PIMD force with a truncated replica.
             self._static_args = self._static_args.copy({'use_neighbor_list':False})
             self._typed_nbrs = None
             self._update_submodel_plans(None)
@@ -1030,15 +1048,23 @@ class Simulation:
             first_row = next((row for row in self._typed_nbrs.nbrs_nm.idx_nm if row), [])
             capacities = [int(entry.shape[-1]) * Y for entry in first_row]
             self._update_submodel_plans(capacities)
-            pos_single = pos[0] if pos.ndim == 3 else pos
             allocated = self._typed_nbrs
-            self._typed_nbrs = jax.jit(self._cache_neighbors)(allocated, pos_single, self._current_box)
+            self._typed_nbrs = jax.jit(self._cache_neighbors)(allocated, pos, self._current_box)
             if self._trim_mp_padding and bool(jnp.any(self._typed_nbrs.did_buffer_overflow)):
                 # Initialization cannot rely on chunk rollback to repair the first force.
                 self._trim_mp_padding = False
-                self._typed_nbrs = jax.jit(self._cache_neighbors)(allocated, pos_single, self._current_box)
+                self._typed_nbrs = jax.jit(self._cache_neighbors)(allocated, pos, self._current_box)
 
     def _cache_neighbors(self, nbrs, position=None, box=None):
+        if self._is_pimd and self._any_fused:
+            # Preserve local type indices and build each Morton order from its own bead.
+            # pack_neighbors expects a frame axis even for a single graph.
+            indices = jax.tree.map(lambda group: group[:, None], nbrs.nbrs_nm)
+            pack_beads = jax.vmap(self._cache_local_neighbors, in_axes=(0, 0, None))
+            return pack_beads(nbrs.set(nbrs_nm=indices), position, box)
+        return self._cache_local_neighbors(nbrs, position, box)
+
+    def _cache_local_neighbors(self, nbrs, position, box):
         Y = self._static_args['lattice']['lattice_max']
         indices = jax.tree.map(lambda n: jnp.repeat(n, Y, axis=-1), nbrs.nbrs_nm)
         packed = _pimd.pack_neighbors(indices, self._type_count, self._need_mp_order)
@@ -1192,21 +1218,20 @@ class Simulation:
 
         return soft_update_nbrs
 
+    def _centered_velocity(self, state):
+        """Subtract a single mass-weighted velocity across all mobile atoms and beads."""
+        mobile_mass = state.mass if self._mobile is None else state.mass * self._mobile[:, None]
+        axes = (0, 1) if self._is_pimd else 0
+        momentum = (state.velocity * mobile_mass).sum(axis=axes)
+        velocity = state.velocity - momentum / (mobile_mass.sum() * self._n_bead)
+        if self._mobile is not None:
+            velocity = jnp.where(self._mobile[:, None], velocity, 0.0)
+        return velocity
+
     def remove_com_motion(self):
-        '''
-            Remove the center-of-mass velocity from the current state.
-        '''
-        if self._is_pimd:
-            # mass is (N,1); velocity is (P,N,3). Sum over (beads, atoms) -> (3,).
-            total_mom = (self._state.velocity * self._state.mass).sum(axis=(0, 1))
-            total_mass = self._state.mass.sum() * self._n_bead
-            velocity = self._state.velocity - total_mom / total_mass
-            self.setVelocity(velocity)
-            return
-        mobile_mass = self._state.mass * (self._mobile[:, None] if self._mobile is not None else jnp.ones_like(self._state.mass, dtype=bool))
-        velocity = self._state.velocity - (self._state.velocity * mobile_mass).sum(0) / mobile_mass.sum()
-        self.setVelocity(velocity)
-        
+        """Remove the center-of-mass velocity from the current state."""
+        self.setVelocity(self._centered_velocity(self._state))
+
     def _trajectory_frame(self, state, box, frame_keys=None):
         if frame_keys is None:
             frame = dict(position=state.position, velocity=state.velocity, box=box)
@@ -1271,10 +1296,7 @@ class Simulation:
             else:
                 state = self._apply_fn(state, nbrs_nm=indices)
             if self._remove_com_motion:
-                mobile_mass = state.mass * (self._mobile[:, None] if self._mobile is not None else jnp.ones_like(state.mass, dtype=bool))
-                velocity = state.velocity - (state.velocity * mobile_mass).sum(0) / mobile_mass.sum()
-                # Do not give frozen atoms the negative center-of-mass velocity.
-                state = state.set(momentum=mobile_mass * velocity)
+                state = state.set(momentum=state.mass * self._centered_velocity(state))
             return state, typed_nbrs, error_code, profile, potential
 
         def nosample_inner_steps(states, length):
@@ -1311,7 +1333,10 @@ class Simulation:
             state, typed_nbrs, error_code, profile, potential = carry
             return (state, typed_nbrs, error_code | self._check_hard_overflow(state, typed_nbrs), profile, potential), traj
 
-        return jax.jit(nosample_inner_steps), jax.jit(sampled_inner_steps, static_argnums=(1, 2, 3, 4))
+        return (
+            jax.jit(nosample_inner_steps, compiler_options=self._md_compile_options),
+            jax.jit(sampled_inner_steps, static_argnums=(1, 2, 3, 4), compiler_options=self._md_compile_options),
+        )
 
     def _initialize_run(self, steps,
                         dump_interval=None,

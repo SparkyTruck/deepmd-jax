@@ -19,6 +19,9 @@ if ! command -v "$nvcc" >/dev/null; then
     exit 1
 fi
 
+nvcc=$(readlink -f -- "$(command -v "$nvcc")")
+cuda_lib64=$(dirname -- "$(dirname -- "$nvcc")")/lib64
+
 include=$(JAX_PLATFORMS=cpu "$python_bin" -c 'import jax.ffi; print(jax.ffi.include_dir())')
 if [[ ! -f "$include/xla/ffi/api/ffi.h" ]]; then
     echo "JAX FFI headers missing from $include. Check PYTHON." >&2
@@ -51,6 +54,9 @@ if [[ -n "${CUDA_ARCHS:-}" ]]; then
 fi
 
 flags=()
+if [[ -d "$cuda_lib64" ]]; then
+    flags+=(-Xlinker -rpath -Xlinker "$cuda_lib64")
+fi
 while read -r code; do
     flags+=("-gencode" "arch=compute_$code,code=sm_$code")
 done <<< "$targets"
@@ -60,11 +66,12 @@ flags+=("-gencode" "arch=compute_$code,code=compute_$code")
 output_dir=${1:-$here}
 output="$output_dir/libcupo_dpjax_portable.so"
 temporary=$(mktemp "$output_dir/libcupo_build_XXXXXXXX")
-trap 'rm -f -- "$temporary"' EXIT
 echo "CUDA targets: ${targets//$'\n'/ }"
 "$nvcc" -O3 -std=c++17 -shared --cudart shared -Xcompiler -fPIC \
-    -I"$include" "${flags[@]}" "$here/cupo_kernels.cu" -o "$temporary"
+    -diag-suppress=940,2473 -isystem "$include" "${flags[@]}" "$here/cupo_kernels.cu" -o "$temporary"
+# Publish a complete binary with a completion timestamp, even when the linker
+# retained the temporary file timestamp.
+touch -- "$temporary"
 chmod 755 "$temporary"
 mv -f -- "$temporary" "$output"
-trap - EXIT
 echo "Built $output"

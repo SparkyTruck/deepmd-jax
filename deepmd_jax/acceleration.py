@@ -254,11 +254,14 @@ def select_submodel_plan(
     allow_cuda_stage3: bool = True,
     atomic_layout_override: str | None = None,
     sr_layout_override: str | None = None,
+    native_copies: int = 1,
 ) -> SubmodelExecutionPlan:
     """Select optimal layout, tiling, and checkpointing for a single submodel.
 
     Evaluated after neighbor-list allocation so ``capacities`` reflects the true
     per-species Verlet buffer widths rather than training-set ``Nnbrs`` averages.
+    ``native_copies`` reserves equal shares for simultaneous PIMD bead graphs
+    and DPLR submodels. Only the unchunked native fallback needs this limit.
     """
     if bool(model_params.get("atomic", False)) and atomic_layout_override is not None:
         requested = atomic_layout_override
@@ -324,6 +327,7 @@ def select_submodel_plan(
 
     # Reserve at most ~38% of currently available VRAM for local descriptor pair activations.
     vram_budget = int(profile.available_vram_bytes * 0.38)
+    native_safe_limit = int(profile.available_vram_bytes * 0.62)
 
     if not use_mp:
         if ffi_ready and is_compressed and c_dim <= 256:
@@ -343,7 +347,14 @@ def select_submodel_plan(
                 reason="cuda_compressed_radial",
             )
 
-        if requested == "auto" and is_compressed and n_sel_centers * max(1, m_total) >= 120_000:
+        bytes_per_center = max(1, m_total * (4 * c_dim + 2 * x_dim + 12) * itemsize)
+        native_radial_bytes = n_sel_centers * bytes_per_center
+        if (
+            requested == "auto"
+            and is_compressed
+            and n_sel_centers * max(1, m_total) >= 120_000
+            and (native_copies == 1 or native_copies * native_radial_bytes <= native_safe_limit)
+        ):
             return SubmodelExecutionPlan(
                 layout="native",
                 use_cuda_ffi=False,
@@ -355,13 +366,12 @@ def select_submodel_plan(
                 direct_species_fitting=direct_species_fitting,
                 m_total=m_total,
                 padding_ratio=padding_ratio,
-                estimated_peak_bytes=0,
+                estimated_peak_bytes=native_radial_bytes if native_copies > 1 else 0,
                 reason="auto_pure_jax_compressed_native",
             )
 
         # Pure-JAX or float64 radial descriptor: size batch to fit comfortably in VRAM without tiny tiles.
-        bytes_per_center = max(1, m_total * (4 * c_dim + 2 * x_dim + 12) * itemsize)
-        desc_batch = max(256, min(max(1, n_sel_centers), min(8192, vram_budget // bytes_per_center)))
+        desc_batch = min(max(1, n_sel_centers), max(256, min(8192, vram_budget // bytes_per_center)))
         peak_bytes = min(max(1, n_sel_centers), desc_batch) * bytes_per_center
         return SubmodelExecutionPlan(
             layout="fused",
@@ -432,7 +442,6 @@ def select_submodel_plan(
     selective_bytes = n_sel_centers * max(1, m_total) * selective_channels * itemsize
     native_mp_channels = (2 * mp_layers + 4) * mp_max_w + 2 * e_dim + x_dim
     native_mp_bytes = n_sel_centers * max(1, m_total) * native_mp_channels * itemsize
-    native_safe_limit = int(profile.available_vram_bytes * 0.62)
 
     if mp_checkpoint_override is not None:
         chk_mode = mp_checkpoint_override
@@ -462,7 +471,11 @@ def select_submodel_plan(
     # keep tiled chk_full so extreme systems degrade gracefully in memory instead of OOMing.
     if requested == "auto" and not cuda_frontend_ok:
         total_pair_slots = n_sel_centers * max(1, m_total)
-        if (is_compressed or total_pair_slots >= 120_000) and native_mp_bytes <= native_safe_limit:
+        # Stage 1 processes all atoms, including unselected Wannier sources.
+        activation_bytes = native_mp_bytes
+        if native_copies > 1:
+            activation_bytes += sum(counts) * bytes_per_center_s1
+        if (is_compressed or total_pair_slots >= 120_000) and native_copies * activation_bytes <= native_safe_limit:
             return SubmodelExecutionPlan(
                 layout="native",
                 use_cuda_ffi=False,
@@ -474,7 +487,7 @@ def select_submodel_plan(
                 direct_species_fitting=direct_species_fitting,
                 m_total=m_total,
                 padding_ratio=padding_ratio,
-                estimated_peak_bytes=native_mp_bytes,
+                estimated_peak_bytes=activation_bytes,
                 reason="auto_native_large_pure_jax_mp",
             )
     # When CUDA frontend is active (e.g. e_dim > 64 or non-uniform MP widths) and uncheckpointed
@@ -519,6 +532,38 @@ def select_submodel_plan(
         estimated_peak_bytes=peak_est,
         reason=f"mp_gemm_chk_{chk_mode}",
     )
+
+
+def pimd_batch_size(n_bead, models, plans, n_atoms, dtype, box, device):
+    """Bound simultaneous bead activations using allocated neighbor capacities.
+
+    Account for both DPLR submodels, the mesh and the persistent per-bead
+    spatial cache. The remaining device memory covers autodiff workspaces,
+    the integrator, and the allocator. Re-evaluate on neighbor reallocation.
+    """
+    from .utils import get_p3mlr_grid_size
+
+    # CUDA descriptor and MP calls have no batching rule. A scalar map
+    # also bounds dense native activations in mixed DPLR plans.
+    if any(plan.use_cuda_ffi or plan.layout == "native" for plan in plans.values()):
+        return 1
+
+    itemsize = np.dtype(dtype).itemsize
+    available = inspect_device(device).available_vram_bytes
+    width = max(plan.m_total for plan in plans.values())
+    spatial_bytes = n_bead * n_atoms * (width + 2) * np.dtype(np.int32).itemsize
+    budget = max(0, int(available * 0.38) - spatial_bytes)
+    per_bead = 0
+    for model in models:
+        plan = plans[id(model)]
+        params = model.params
+        per_bead += plan.estimated_peak_bytes
+        per_bead += 2 * itemsize * n_atoms * sum(params["fit_widths"])
+        if params["type"] == "dplr":
+            grid = get_p3mlr_grid_size(box, params["dplr_beta"], params["dplr_resolution"])
+            per_bead += 16 * itemsize * int(np.prod(grid))
+
+    return min(n_bead, max(1, budget // max(1, per_bead)))
 
 
 def potential_layout(
@@ -581,6 +626,22 @@ def enable_compilation_cache(directory: str | Path) -> None:
         jax.config.update("jax_compilation_cache_dir", str(cache))
         jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
         jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
+
+
+def md_compiler_options(*, one_shot: bool = False) -> dict[str, int] | None:
+    """Return per-JIT XLA compiler options without touching process-global XLA_FLAGS.
+
+    On CUDA backends, skipping GEMM autotuning eliminates large compile pauses
+    for top-level MD/evaluation graphs while preserving steady-state throughput.
+    """
+    if jax.default_backend() not in ("gpu", "cuda"):
+        return None
+    if one_shot:
+        return {"xla_gpu_autotune_level": 0}
+    device = inspect_device()
+    if device.compute_capability >= (6, 0):
+        return {"xla_gpu_autotune_level": 0}
+    return None
 
 
 def maybe_enable_env_compilation_cache() -> None:

@@ -624,7 +624,7 @@ def fused_compressed_descriptor(
     and 10-channel (``use_2nd=True``) environment matrices, subset center selection
     (e.g. Wannier centers on Oxygen only), absent species, and float32/float64.
     """
-    from .utils import environment_matrix
+    from .utils import environment_matrix, endpoint_slope
 
     dtype = coord_hi.dtype
     x_dim = 10 if use_2nd else 4
@@ -680,6 +680,11 @@ def fused_compressed_descriptor(
     rcut_sq = rcut_val * rcut_val
     inv_nnbrs = float(1.0 / float(nnbrs))
 
+    endpoint = bounds[:, 1] - knot_hi[:, -1]
+    if knot_lo is not None:
+        endpoint -= knot_lo[:, -1]
+    slopes = endpoint_slope(coefficients[:, -1], endpoint)
+
     def contract(local_idx: jax.Array) -> jax.Array:
         valid_center = local_idx < n_centers
         safe_local = jnp.minimum(local_idx, n_centers - 1)
@@ -715,15 +720,17 @@ def fused_compressed_descriptor(
         @jax.custom_vjp
         def eval_poly(u_in: jax.Array, act_mask: jax.Array, p_idx: jax.Array) -> jax.Array:
             tbl = bounds[p_idx]
-            b_idx = jnp.clip(((u_in - tbl[..., 0]) / tbl[..., 2]).astype(jnp.int32), 0, packed_tables.ngrids - 1)
-            off = (u_in - knot_hi[p_idx, b_idx]) - knot_lo[p_idx, b_idx] if knot_lo is not None else (u_in - knot_hi[p_idx, b_idx])
+            bounded = jnp.where(u_in > tbl[..., 1], tbl[..., 1], u_in)
+            b_idx = jnp.clip(((bounded - tbl[..., 0]) / tbl[..., 2]).astype(jnp.int32), 0, packed_tables.ngrids - 1)
+            off = (bounded - knot_hi[p_idx, b_idx]) - knot_lo[p_idx, b_idx] if knot_lo is not None else (bounded - knot_hi[p_idx, b_idx])
             if strict_bounds:
-                off = jnp.where((u_in >= tbl[..., 0]) & (u_in <= tbl[..., 1]), off, jnp.nan)
+                off = jnp.where(u_in >= tbl[..., 0], off, jnp.nan)
             off = jnp.where(act_mask, off, 0.0)[..., None]
             poly_acc = coefficients[p_idx, b_idx, 0]
             for deg in range(1, 6):
                 poly_acc = poly_acc * off + coefficients[p_idx, b_idx, deg]
-            return poly_acc
+            excess = jnp.where(act_mask, u_in - bounded, 0.0)
+            return poly_acc + excess[..., None] * slopes[p_idx]
 
         def eval_poly_fwd(u_in: jax.Array, act_mask: jax.Array, p_idx: jax.Array):
             return eval_poly(u_in, act_mask, p_idx), (u_in, act_mask, p_idx)
@@ -731,8 +738,9 @@ def fused_compressed_descriptor(
         def eval_poly_bwd(res, g_poly: jax.Array):
             u_in, act_mask, p_idx = res
             tbl = bounds[p_idx]
-            b_idx = jnp.clip(((u_in - tbl[..., 0]) / tbl[..., 2]).astype(jnp.int32), 0, packed_tables.ngrids - 1)
-            off = (u_in - knot_hi[p_idx, b_idx]) - knot_lo[p_idx, b_idx] if knot_lo is not None else (u_in - knot_hi[p_idx, b_idx])
+            bounded = jnp.where(u_in > tbl[..., 1], tbl[..., 1], u_in)
+            b_idx = jnp.clip(((bounded - tbl[..., 0]) / tbl[..., 2]).astype(jnp.int32), 0, packed_tables.ngrids - 1)
+            off = (bounded - knot_hi[p_idx, b_idx]) - knot_lo[p_idx, b_idx] if knot_lo is not None else (bounded - knot_hi[p_idx, b_idx])
             off = jnp.where(act_mask, off, 0.0)[..., None]
             dp = 5.0 * coefficients[p_idx, b_idx, 0]
             for deg, factor in ((1, 4.0), (2, 3.0), (3, 2.0), (4, 1.0)):
@@ -933,7 +941,7 @@ def mp_pair_frontend(
     is_ortho: bool,
 ) -> tuple[jax.Array, jax.Array]:
     """Pure-JAX MP Stage-3 pair frontend: geometry + direct poly + SV field + layer 0."""
-    from .utils import environment_matrix
+    from .utils import environment_matrix, endpoint_slope
 
     high = coord[spatial_perm]
     safe_nbrs = jnp.minimum(jnp.maximum(nbrs_b, 0), n_atoms - 1)
@@ -959,17 +967,23 @@ def mp_pair_frontend(
     env_x = environment_matrix(s_scaled, direction.swapaxes(1, 2), use_2nd)
     r3_vec = env_x[:, 1:4, :].swapaxes(1, 2)  # (B, cap_b, 3)
 
-    srmin_val, _srmax_val, delta_hi_val, _delta_lo_val = meta_zb
-    bin_idx = jnp.clip(((u_val - srmin_val) / delta_hi_val).astype(jnp.int32), 0, ngrids - 1)
+    srmin_val, srmax_val, delta_hi_val, _delta_lo_val = meta_zb
+    bounded = jnp.where(u_val > srmax_val, srmax_val, u_val)
+    bin_idx = jnp.clip(((bounded - srmin_val) / delta_hi_val).astype(jnp.int32), 0, ngrids - 1)
     if knot_lo_zb is not None:
-        offset = (u_val - knot_hi_zb[bin_idx]) - knot_lo_zb[bin_idx]
+        offset = (bounded - knot_hi_zb[bin_idx]) - knot_lo_zb[bin_idx]
     else:
-        offset = u_val - knot_hi_zb[bin_idx]
+        offset = bounded - knot_hi_zb[bin_idx]
     offset = jnp.where(active, offset, 0.0)[..., None]
 
     direct = poly_zb[bin_idx, 0]
     for degree in range(1, 6):
         direct = direct * offset + poly_zb[bin_idx, degree]
+    excess = jnp.where(active, u_val - bounded, 0.0)
+    endpoint = srmax_val - knot_hi_zb[-1]
+    if knot_lo_zb is not None:
+        endpoint -= knot_lo_zb[-1]
+    direct += excess[..., None] * endpoint_slope(poly_zb[-1], endpoint)
 
     sv_nbr = sv_target_z[safe_nbrs]  # (B, cap_b, 4, E)
     sv_sum = sv_center_zb[:, None, :, :] + sv_nbr
