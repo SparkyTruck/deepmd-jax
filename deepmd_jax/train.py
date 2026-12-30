@@ -11,8 +11,7 @@ from .utils import get_p3mlr_fn, get_p3mlr_grid_size, load_model, save_model, co
 from .data import Dataset, compute_lattice_candidate, get_atomic_stats
 from .dpmodel import DPModel
 from typing import Union, List
-import tempfile
-import os
+from .utils import validate_species, shift
 
 def train(
     *,
@@ -312,6 +311,7 @@ def train(
         if type(dplr_q_wc) is not list:
             raise ValueError('Must properly provide dplr_q_wc for model_type "dplr".')
         wc_model, wc_variables = params['dplr_wannier_model_and_variables'] if init_model_path is not None else load_model(dplr_wannier_model_path, replicate=False)
+        validate_species(wc_model.params, (), chemical_types, ntypes)
         if len(dplr_q_wc) != len(wc_model.params['nsel']):
             raise ValueError('dplr_q_wc must correspond to atomic_sel of the Wannier model.')
         subsets = train_data.get_flattened_data()
@@ -654,6 +654,8 @@ def test(
     test_data.compute_lattice_candidate(model.params['rcut'],
                                         mp=model.params.get('use_mp', False))
     if 'dplr' in model.params['type']:
+        wc_model = model.params["dplr_wannier_model_and_variables"][0]
+        validate_species(wc_model.params, (), model.params.get("chemical_types"), model.params["ntypes"])
         subsets = test_data.get_flattened_data()
         batch_cache = {}
         for subset in subsets:
@@ -823,76 +825,83 @@ def evaluate(
                 chemical_types (extxyz path), type_idx is interpreted as atomic numbers (Z).
             batch_size: Increase for potentially faster evaluation, but requires more memory.
     '''
-    # input shape check
-    try:
-        assert coord.ndim == 3 and coord.shape[2] == 3
-        assert type_idx.ndim == 1 and box.ndim in [1, 2, 3]
-        assert coord.shape[1] == type_idx.shape[0]
-        assert coord.shape[0] == box.shape[0]
-        if box.ndim == 1:
-            box = box[:, None, None] * jnp.eye(3)
-        elif box.ndim == 2:
-            if box.shape[1] == 1:
-                box = box[:, None] * jnp.eye(3)
-            elif box.shape[1] == 3:
-                box = jax.vmap(jnp.diag)(box)
-            else:
-                box = box.reshape(box.shape[0], 3, 3)
-        elif box.ndim == 3:
-            assert box.shape[1] == 3 and box.shape[2] == 3
-    except:
-        raise ValueError('Input shapes are incorrect: \n' + 
-                         'coord: (n_frames, n_atoms, 3) \n' +
-                         'box: (n_frames) + (,) or (1,) or (3,) or (9), or (3,3) \n' +
-                         'type_idx (n_atoms).')
-    
-    model, _ = load_model(model_path, replicate=False)
-    ct = model.params.get('chemical_types')
-    if ct is not None:
-        type_idx_np = np.array(type_idx, dtype=int)
-        unknown = set(type_idx_np.tolist()) - set(ct)
-        if unknown:
-            raise ValueError('Atomic numbers %s in type_idx are not in model.params["chemical_types"]=%s'
-                             % (sorted(unknown), ct))
-        z_to_idx = {z: i for i, z in enumerate(ct)}
-        type_idx = np.array([z_to_idx[z] for z in type_idx_np], dtype=int)
+    return Predictor(model_path, type_idx).evaluate(coord, box, batch_size)
 
-    # create dataset in temp directory and use test() to evaluate
-    with tempfile.TemporaryDirectory() as temp_dir:
-        set_dir = os.path.join(temp_dir, "set.001")
-        coord_path = os.path.join(set_dir, "coord.npy")
-        box_path = os.path.join(set_dir, "box.npy")
-        type_idx_path = os.path.join(temp_dir, "type.raw")
-        os.makedirs(set_dir, exist_ok=True)
-        np.save(coord_path, coord.reshape(coord.shape[0], -1))
-        np.save(box_path, box.reshape(box.shape[0], -1))
-        with open(type_idx_path, "w") as f:
-            f.write("\n".join(np.array(type_idx, dtype=int).astype(str)))
-        if 'atomic' in model.params['type']:
-            atomic_path = os.path.join(set_dir, model.params['atomic_data_prefix'] + ".npy")
-            label_count = np.isin(type_idx, model.params['nsel']).sum()
-            label_dim = {'atomic_t2':9, 'atomic':3, 'atomic_scalar':1}[model.params['type']]
-            np.save(atomic_path, np.zeros((coord.shape[0], label_count * label_dim)))
-        elif model.params['type'] in ('energy', 'dplr'):
-            energy_path = os.path.join(set_dir, "energy.npy")
-            force_path = os.path.join(set_dir, "force.npy")
-            np.save(energy_path, np.zeros(coord.shape[0]))
-            np.save(force_path, np.zeros((coord.reshape(coord.shape[0], -1)).shape))
-        _, test_results = test(model_path, temp_dir, batch_size)
 
-    if model.params['type'] in ('energy', 'dplr'):
-        return {
-            'energy': np.asarray([
-                result['predicted_energy'] for result in test_results]),
-            'force': np.stack([
-                result['predicted_force'] for result in test_results], axis=0),
-        }
-    key = model.params['atomic_data_prefix']
-    return {
-        key: np.stack([
-            result['predicted_atomic'] for result in test_results], axis=0)
-    }
-    
+class Predictor:
+    """Reuse a checkpoint and compiled inference for one ordered species sequence."""
+
+    def __init__(self, model_path: str, type_idx: np.ndarray):
+        self.model, self.variables = load_model(model_path, replicate=False)
+        config = self.model.params
+        types = np.asarray(type_idx)
+        if types.ndim != 1 or not types.size or not np.issubdtype(types.dtype, np.integer):
+            raise ValueError("Expected one integer type per atom.")
+        elements = config.get("chemical_types")
+        if elements is not None:
+            lookup = {z: i for i, z in enumerate(elements)}
+            if not all(z in lookup for z in types):
+                raise ValueError("Atomic number absent from chemical_types.")
+            types = np.array([lookup[z] for z in types])
+        validate_species(config, types)
+        self.types = tuple(map(int, types))
+        self.batch_cache = {}
+        if config["type"] == "dplr":
+            wc, _ = config["dplr_wannier_model_and_variables"]
+            validate_species(wc.params, types, elements, config["ntypes"])
+        if config["type"] in ("energy", "dplr"):
+            predict = self.model.energy_and_force
+        elif config["type"] in ("atomic", "atomic_t2", "atomic_scalar"):
+            def predict(variables, coord, box, static):
+                return self.model.apply(variables, coord, box, static)[0]
+        else:
+            raise ValueError("Unsupported model type for evaluate().")
+        self.predict = jax.jit(jax.vmap(predict, (None, 0, 0, None)), static_argnums=3)
+
+    def evaluate(self, coord: np.ndarray, box: np.ndarray, batch_size: int = 1) -> dict:
+        """Predict in input order from Cartesian angstrom coordinates and row-vector cells."""
+        coord = np.asarray(coord)
+        box = np.asarray(box)
+        frames = len(coord)
+        if not frames or coord.shape != (frames, len(self.types), 3) or batch_size < 1:
+            raise ValueError("Expected nonempty (frames, atoms, 3) coordinates and positive batch size.")
+        if box.shape in ((frames,), (frames, 1), (frames, 3)):
+            box = box.reshape(frames, 1, -1) * np.eye(3, dtype=box.dtype)
+        elif box.shape == (frames, 9):
+            box = box.reshape(frames, 3, 3)
+        if box.shape != (frames, 3, 3):
+            raise ValueError("Expected one cell per frame.")
+        # Match DatasetLeaf's periodic coordinate convention before differentiation.
+        coord = np.asarray(jax.vmap(shift)(coord, box))
+        config = self.model.params
+        lattice = compute_lattice_candidate(box, config["rcut"], print_info=False)
+        lattice.update(use_neighborlist=False, max_nbrs=None)
+        counts = tuple(np.bincount(self.types, minlength=config["ntypes"]))
+        if len(lattice["lattice_cand"]) == 1:
+            capacity = get_max_nbrs(coord, box, self.types, counts, config["rcut"], lattice["ortho"])
+            limits = tuple(map(int, capacity))
+            if neighborlist_is_efficient(limits, len(self.types), config.get("use_mp", False)):
+                lattice.update(use_neighborlist=True, max_nbrs=limits)
+        static = _get_static_args(self.types, lattice)
+        outputs = []
+        for start in range(0, frames, batch_size):
+            section = slice(start, start + batch_size)
+            outputs.append(jax.device_get(self.predict(self.variables, coord[section], box[section], static)))
+        if config["atomic"]:
+            return {config["atomic_data_prefix"]: np.concatenate(outputs)}
+        energy, force = map(np.concatenate, zip(*outputs))
+        if config["type"] == "dplr":
+            # Preprocessing subtracts the long-range contribution from its labels.
+            # Negate once on each side to reuse its exact energy and force convention.
+            data = dict(coord=coord, box=box, energy=-energy, force=-force)
+            process_long_range_subset(
+                dict(data=data, types=self.types, metadata=None), config["dplr_q_atoms"], config["dplr_q_wc"],
+                config["dplr_beta"], config["dplr_resolution"], *config["dplr_wannier_model_and_variables"],
+                batch_cache=self.batch_cache,
+            )
+            energy, force = -data["energy"], -data["force"]
+        return {"energy": energy, "force": force}
+
 
 def split_training_buckets(entries):
     """Bound padding for heterogeneous compositions without compiling once per leaf.
@@ -1168,7 +1177,7 @@ def process_long_range_subset(subset, dplr_q_atoms, dplr_q_wc, dplr_beta, dplr_r
     use_neighborlist = bool(use_neighbor_list_when_possible and one_image and probe_neighbors)
     type_count = tuple(np.bincount(type_idx, minlength=wc_model.params['ntypes']))
     max_nbrs = tuple(map(int, np.asarray(get_max_nbrs(data['coord'], data['box'],
-        tuple(type_idx), type_count, wc_model.params['rcut'])))) if use_neighborlist else None
+        tuple(type_idx), type_count, wc_model.params['rcut'], lattice_args['ortho'])))) if use_neighborlist else None
     if max_nbrs is not None and not neighborlist_is_efficient(
             max_nbrs, len(type_idx), wc_model.params.get('use_mp', False)):
         use_neighborlist, max_nbrs = False, None
@@ -1191,7 +1200,15 @@ def process_long_range_subset(subset, dplr_q_atoms, dplr_q_wc, dplr_beta, dplr_r
 
     # Bound simultaneous descriptor activations and FFT workspaces. Leave room
     # for differentiation, allocator fragmentation and other resident models.
-    pair_count = len(type_idx) * (sum(max_nbrs) if max_nbrs else len(type_idx) * lattice_args['lattice_max'])
+    atoms = len(type_idx)
+    active_counts = np.asarray(type_count)
+    active_counts = active_counts[active_counts > 0]
+    block_size = min(64, max(active_counts))
+    padded_atoms = int(np.sum((active_counts + block_size - 1) // block_size)) * block_size
+    target_width = max(max_nbrs) if max_nbrs and max(max_nbrs) else max(active_counts)
+    pair_count = padded_atoms * len(active_counts) * int(target_width) * lattice_args["lattice_max"]
+    # Account for geometric search scratch independently of descriptor activations.
+    search_bytes = 24 * padded_atoms ** 2 if max_nbrs else 0
     charges = np.concatenate((qatoms, qwc))
 
     if not ordered_mp:
@@ -1227,7 +1244,7 @@ def process_long_range_subset(subset, dplr_q_atoms, dplr_q_wc, dplr_beta, dplr_r
             if len(batch_cache) >= 8:
                 batch_cache.pop(next(iter(batch_cache)))
             batch_cache[key] = evaluate
-        frame_bytes = itemsize * (8 * pair_count * width + 32 * int(np.prod(grid)))
+        frame_bytes = search_bytes + itemsize * (8 * pair_count * width + 32 * int(np.prod(grid)))
         batch_size = min(16, len(frame_indices), max(1, budget // max(1, frame_bytes)))
         for start in range(0, len(frame_indices), batch_size):
             indices = frame_indices[start:start + batch_size]

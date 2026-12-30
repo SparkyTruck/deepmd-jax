@@ -11,6 +11,7 @@ from scipy.spatial import cKDTree
 from . import acceleration, simulation_ops
 from .data import compute_lattice_candidate
 from .dpmodel import DPModel
+from .utils import validate_species
 from .utils import Neighbors, dplr_charges, get_p3mlr_fn, get_p3mlr_grid_size, load_model
 
 
@@ -121,6 +122,8 @@ class DPJaxCalculator(Calculator):
         ntypes = self._model.params["ntypes"]
         if types.ndim != 1 or not len(types) or np.any((types < 0) | (types >= ntypes)):
             raise ValueError("Expected one valid model type per atom")
+        for model in self._models:
+            validate_species(model.params, types, self._chemical_types, ntypes)
         if not np.array_equal(self._type_idx, types):
             self._type_idx = types.copy()
             self._order = np.argsort(types, kind="stable")
@@ -242,7 +245,10 @@ class DPJaxCalculator(Calculator):
         positions = self.atoms.get_positions()
         if len(positions) != len(self._type_idx):
             raise ValueError("type_idx length does not match atom count")
-        cell = np.asarray(self.atoms.get_cell(complete=True))
+        cell = np.asarray(self.atoms.get_cell())
+        volume = abs(np.linalg.det(cell))
+        if not np.all(self.atoms.pbc) or not np.isfinite(volume) or volume <= 0:
+            raise ValueError("DPJaxCalculator requires three periodic axes and a nonsingular cell.")
         # The fused table builder and native scalar constants follow JAX's
         # precision context. Scope it to this calculator, not the caller.
         with jax.enable_x64(self._dtype == jnp.float64):

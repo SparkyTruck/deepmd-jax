@@ -76,7 +76,7 @@ def Dataset(paths, labels, params=None, chemical_types=None):
     DatasetLeaf, DatasetGroup, ExtXYZDataset, or DPDataset
         - DatasetLeaf: For single composition groups.
         - DatasetGroup: For composite datasets with multiple subsets.
-        - ExtXYZDataset: For extxyz files, groups frames by composition into DatasetLeaf subsets.
+        - ExtXYZDataset: For extxyz files, groups frames by ordered species into DatasetLeaf subsets.
         - DPDataset: For a DP format directory.
 
     Constraints:
@@ -348,6 +348,8 @@ class ExtXYZDataset(DatasetGroup):
             if not isinstance(atoms_list, list):
                 atoms_list = [atoms_list]
             for atoms in atoms_list:
+                if not np.all(atoms.pbc) or atoms.cell.rank != 3 or not np.isfinite(atoms.cell.volume) or atoms.cell.volume <= 0:
+                    raise ValueError("ExtXYZ requires three periodic axes and a nonsingular cell.")
                 zs = np.asarray(atoms.get_atomic_numbers(), dtype=int)
                 all_zs.update(zs.tolist())
                 entry = {'_zs': zs, '_source_index': len(raw_frames)}
@@ -388,8 +390,8 @@ class ExtXYZDataset(DatasetGroup):
         for entry in raw_frames:
             zs = entry.pop('_zs')
             types = np.array([z_to_idx[int(z)] for z in zs], dtype=int)
-            tc = tuple(int((np.sort(types) == i).sum()) for i in range(ntypes))
-            grp = groups.setdefault(tc, {'type': types, 'frames': []})
+            # Coordinates, forces and selected atomic labels stay in input order.
+            grp = groups.setdefault(tuple(types), {'type': types, 'frames': []})
             grp['frames'].append(entry)
 
         subsets = []
@@ -400,7 +402,7 @@ class ExtXYZDataset(DatasetGroup):
             subsets.append(DatasetLeaf(labels, params or {}, grp['type'], data))
 
         super().__init__(subsets, chemical_types=chemical_types)
-        print('# Dataset loaded (extxyz): %d frames in %d composition group(s). Path:'
+        print('# Dataset loaded (extxyz): %d frames in %d species-order group(s). Path:'
               % (len(raw_frames), len(subsets)),
               ''.join(['\n# \t\'%s\'' % abspath(p) for p in paths]))
 

@@ -721,12 +721,111 @@ def get_neighbor_list(coord, box, type_idx, type_count, rcut, max_nbrs):
     return [list(nbrs_m) for nbrs_m in zip(*nbrs_mn)]
 
 
+# Small cells benefit from the dense XLA path. The spatial path requires a
+# single minimum image and an axis-aligned cell.
+CELL_LIST_THRESHOLD = 1024
+
+
+def _cell_neighbors(centers, targets, center_ids, target_ids, kinds, box, cutoff, species_count,
+                    capacities=None):
+    """Count or pack periodic neighbors without a full center-by-target matrix.
+
+    Negative IDs mark padding. Each sweep visits at most 16 slots in each
+    adjacent bin. Occupancy is measured at runtime, never clipped. Sorting the
+    retained global slots restores the native order within each species.
+    """
+    centers, targets, box = jax.tree.map(lax.stop_gradient, (centers, targets, box))
+    lengths = jnp.diag(box)
+    # Leave roundoff margin at bin boundaries and bound the flattened int32 key.
+    bins = jnp.clip(jnp.floor(lengths / (cutoff * 1.001)), 1, 1024).astype(jnp.int32)
+
+    def bin_index(points):
+        return jnp.floor((points / lengths % 1) * bins).astype(jnp.int32) % bins
+
+    def key(indices):
+        return (indices[..., 0] * bins[1] + indices[..., 1]) * bins[2] + indices[..., 2]
+
+    keys = jnp.where(target_ids >= 0, key(bin_index(targets)), 2 ** 30)
+    order = jnp.argsort(keys)
+    sorted_keys = keys[order]
+    offsets = jnp.asarray(np.indices((3, 3, 3)).reshape(3, -1).T - 1, dtype=jnp.int32)
+    # A one- or two-bin axis aliases periodic offsets. Visit each bin once.
+    unique = jnp.all((offsets >= -(bins > 2).astype(int)) & (offsets <= (bins > 1)), axis=1)
+    adjacent = key((bin_index(centers)[:, None] + offsets) % bins)
+    first = jnp.searchsorted(sorted_keys, adjacent)
+    last = jnp.searchsorted(sorted_keys, adjacent, side="right")
+    lengths_per_bin = jnp.where(unique, last - first, 0)
+    rows = jnp.arange(len(centers))[:, None]
+    counts = jnp.zeros((len(centers), species_count), dtype=jnp.int32)
+    output = None
+    if capacities is not None:
+        starts = jnp.asarray(np.cumsum((0,) + tuple(capacities[:-1])), dtype=jnp.int32)
+        output = jnp.full((len(centers), sum(capacities)), len(targets), dtype=jnp.int32)
+
+    def visit(step, state):
+        totals, packed = state
+        offset = step * 16 + jnp.arange(16)
+        slots = order[first[..., None] + offset].reshape(len(centers), -1)
+        valid = (offset < lengths_per_bin[..., None]).reshape(slots.shape)
+        valid &= (center_ids[:, None] >= 0) & (target_ids[slots] != center_ids[:, None])
+        delta = shift(targets[slots] - centers[:, None], box, True)
+        valid &= (delta ** 2).sum(-1) < cutoff ** 2
+        species = kinds[slots]
+        for kind in range(species_count):
+            hits = valid & (species == kind)
+            previous = totals[:, kind, None]
+            if capacities is not None:
+                rank = previous + jnp.cumsum(hits, axis=1, dtype=jnp.int32) - 1
+                destination = jnp.where(hits & (rank < capacities[kind]), starts[kind] + rank, packed.shape[1])
+                packed = packed.at[rows, destination].set(slots.astype(jnp.int32), mode="drop")
+            totals = totals.at[:, kind].add(hits.sum(axis=1, dtype=jnp.int32))
+        return totals, packed
+
+    steps = (jnp.max(lengths_per_bin) + 15) // 16
+    counts, output = lax.fori_loop(0, steps, visit, (counts, output))
+    maxima = counts.max(axis=0)
+    if capacities is None:
+        return maxima
+    # Capacity comes from a scan over all frames. Surface a violated bound
+    # instead of returning a silently truncated neighbor list.
+    def overflow(flag):
+        def fail(exceeded):
+            if exceeded:
+                raise ValueError("Neighbor capacity exceeded. Recompute the dataset neighbor bounds.")
+        jax.debug.callback(fail, flag)
+        return jnp.bool_(False)
+
+    # Under vmap a conditional would invoke host callbacks even on success.
+    lax.while_loop(lambda flag: flag, overflow, jnp.any(maxima > jnp.asarray(capacities)))
+    groups = jnp.split(output, np.cumsum(capacities)[:-1], axis=1)
+    return jnp.concatenate([jnp.sort(group, axis=1) for group in groups], axis=1)
+
+
+def _cell_blocks(coord, box, cutoff, center_indices, center_mask, target_indices, target_mask,
+                 target_type, width, tile_counts, species_count):
+    """Return global slots in (block, target tile, center, column) order."""
+    counts = tile_counts or (1,) * species_count
+    tile_size = width // max(counts)
+    capacities = tuple(int(n * tile_size) for n in counts)
+    slots = _cell_neighbors(
+        coord[center_indices.ravel()], coord[target_indices.ravel()],
+        jnp.where(center_mask, center_indices, -1).ravel(), jnp.where(target_mask, target_indices, -1).ravel(),
+        target_type, box, cutoff, species_count, capacities,
+    )
+    return slots.reshape(*center_indices.shape, sum(counts), tile_size).transpose(0, 2, 1, 3)
+
+
 @partial(jax.jit, static_argnums=(2,3,4,5,6))
 def get_max_nbrs(coord, box, type_idx, type_count, rcut, ortho=False, images=()):
     """Bound per-species neighbor counts, optionally counting periodic copies."""
     coord, box = jnp.asarray(coord), jnp.asarray(box)
     type_split = np.cumsum((0,) + tuple(type_count))
     def body(i, max_nbrs):
+        if ortho and not images and len(type_idx) >= CELL_LIST_THRESHOLD:
+            ids = jnp.arange(len(type_idx))
+            maxima = _cell_neighbors(coord[i], coord[i], ids, ids, jnp.asarray(type_idx),
+                                     box[i], rcut, len(type_count))
+            return jnp.maximum(max_nbrs, maxima)
         if images:
             # Visit one image at a time to keep the working array quadratic in atoms.
             positions = reorder_by_device(coord[i], type_idx, K=1)
@@ -763,6 +862,21 @@ def dplr_charges(type_idx, q_atoms, q_wc, nsel, ntypes):
     qatoms = np.asarray(q_atoms)[type_idx]
     qwc = np.asarray(q_wc)[pos_in_nsel[type_idx[nsel_mask]]]
     return qatoms, qwc
+
+
+def validate_species(config, types, chemical_types=None, ntypes=None):
+    """Validate shared type IDs. Legacy models without element metadata use index order."""
+    if ntypes is not None and config["ntypes"] != ntypes:
+        raise ValueError("Models sharing neighbor tables must have the same type count.")
+    assert_type_idx_in_valid_types(types, config.get("valid_types", range(config["ntypes"])))
+    elements = config.get("chemical_types")
+    if elements is not None and chemical_types is not None and not np.array_equal(elements, chemical_types):
+        raise ValueError("Inconsistent chemical_types between data and model or between models.")
+    selected = config.get("nsel")
+    if config.get("atomic") and selected is not None:
+        assert_type_idx_in_valid_types(selected, config["valid_types"])
+        if len(set(selected)) != len(selected):
+            raise ValueError("Repeated species in atomic selection.")
 
 
 def assert_type_idx_in_valid_types(type_idx, valid_types):
@@ -1156,7 +1270,11 @@ def block_relative_coord(coord, box, runtime, lattice, width, external, cutoff, 
     if external is None:
         slots = jnp.arange(len(flat), dtype=jnp.int32)
         target_type = jnp.repeat(species, size)
-        if width:
+        if (width and len(flat) >= CELL_LIST_THRESHOLD and lattice.get("ortho", False)
+                and len(lattice.get("lattice_cand", ())) == 1):
+            targets = _cell_blocks(coord, box, cutoff, indices, valid, indices, valid,
+                                   target_type, width, tile_counts, len(active))
+        elif width:
             displacement = shift(flat[None] - flat[:, None], box, lattice.get("ortho", False))
             nearby = (displacement ** 2).sum(-1) < cutoff ** 2
             # A periodic copy of the center may be a real neighbor in very small cells.
@@ -1287,7 +1405,11 @@ def selected_block_relative_coord(coord, box, runtime, lattice, width, external,
     if external is None:
         slots = jnp.arange(n_flat, dtype=jnp.int32)
         target_type = jnp.repeat(target_species, size)
-        if width:
+        if (width and len(flat_targets) >= CELL_LIST_THRESHOLD and lattice.get("ortho", False)
+                and len(lattice.get("lattice_cand", ())) == 1):
+            targets = _cell_blocks(coord, box, cutoff, sel_indices, sel_valid, target_indices, target_valid,
+                                   target_type, width, tile_counts, len(active))
+        elif width:
             flat_centers = centers.reshape(-1, 3)
             displacement = shift(flat_targets[None] - flat_centers[:, None], box, lattice.get("ortho", False))
             nearby = (displacement ** 2).sum(-1) < cutoff ** 2

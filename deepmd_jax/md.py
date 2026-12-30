@@ -13,6 +13,7 @@ from jax.sharding import PartitionSpec as PSpec
 from . import acceleration
 from . import _print as print
 from .data import compute_lattice_candidate
+from .utils import validate_species
 from .utils import (load_model, norm_ortho_box, get_p3mlr_fn, reorder_by_device, dplr_charges, neighbor_spec)
 from .md_utils import (typed_neighbor_list, box_heights, box_scale, neighbor_position, print_run_profile,
             prepare_dumps, write_dump_frame, iso_pressure, TrajectoryWriter, positive_count)
@@ -279,14 +280,9 @@ class Simulation:
             self._all_submodels.append(m)
             if m.params['type'] == 'dplr':
                 self._all_submodels.append(m.params['dplr_wannier_model_and_variables'][0])
-        if self._is_pimd and self._deviation_models:
-            # All consumers share a typed neighbor cache in the primary species order.
-            for submodel in self._all_submodels:
-                if submodel.params["ntypes"] != len(self._type_count):
-                    raise ValueError("PIMD deviation models must share the same type count.")
-                species = submodel.params.get("chemical_types")
-                if species is not None and ct is not None and not np.array_equal(species, ct):
-                    raise ValueError("PIMD deviation models must share the same species order.")
+        # The shared neighbor cache and embedded WC heads use primary model IDs.
+        for submodel in self._all_submodels:
+            validate_species(submodel.params, self._type_idx, ct, self._model.params["ntypes"])
         self._rcut = max(m.params['rcut'] for m in self._all_submodels)
         self._sort_neighbors = any(m.params.get('use_mp', False) for m in self._all_submodels)
         self._remove_com_motion = remove_com_motion
