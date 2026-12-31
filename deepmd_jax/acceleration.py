@@ -132,9 +132,11 @@ def _fallback_vram_bytes(device_kind: str, platform: str) -> int:
         return 32 * 2**30
     if any(tag in upper for tag in ("4090", "3090", "A10", "L4", "P40")) or re.search(r"\bA30\b", upper):
         return 24 * 2**30
+    if "P100" in upper:
+        return (16 if re.search(r"16\s*G", upper) else 12) * 2**30
     if any(tag in upper for tag in ("V100", "4080", "A4000", "T4")):
         return 16 * 2**30
-    if any(tag in upper for tag in ("P100", "4070", "3080", "3060")):
+    if any(tag in upper for tag in ("4070", "3080", "3060")):
         return 12 * 2**30
     return 16 * 2**30
 
@@ -188,49 +190,54 @@ def training_layout(
     steps: int | None = None,
     type_counts: Sequence[int] | None = None,
     nsel: Sequence[int] | None = None,
+    n_compositions: int = 1,
 ) -> str:
     """Choose the parameter layout before model initialization.
 
-    Accounts for GPU compute capability, total training steps (amortizing
-    Ampere/Ada XLA GEMM autotuning cost), and species/selected-center padding
-    efficiency in multi-species atomic models.
+    Uses an empirically calibrated cost model accounting for GPU compute capability,
+    per-composition XLA compilation overhead vs steady-state step time, and species/selected-center padding efficiency.
     """
     if requested not in ("auto", "native", "blocked", "vectorized"):
         raise ValueError("training_layout must be auto, native, blocked or vectorized")
     is_atomic = model_type in ("atomic", "atomic_t2", "atomic_scalar")
     can_block_energy = single_device and complete_types and not hybrid and model_type in ("energy", "dplr")
-    can_block_atomic = single_device and complete_types and not hybrid and is_atomic and not mp
+    can_block_atomic = single_device and complete_types and not hybrid and is_atomic
     can_block = can_block_energy or can_block_atomic
     if requested == "blocked" and not can_block:
         raise ValueError(
             "Blocked training requires a single-device, non-hybrid energy/dplr model "
-            "or non-MP atomic model with complete active types."
+            "or atomic model with complete active types."
         )
     if requested != "auto":
         return requested
-    if can_block_energy:
+    if can_block_energy or (can_block_atomic and mp):
         return "blocked"
     if can_block_atomic:
         profile = inspect_device(device)
         if profile.platform != "gpu" or profile.compute_capability < (8, 0):
             return "blocked"
-        # Short runs may not amortize the vectorized layout’s extra compilation cost.
-        if steps is not None and int(steps) < 80_000:
-            return "blocked"
-        # When >=3 species have imbalanced counts or sparse selected centers,
-        # vectorized padding inflates every species to max(type_counts).
+        # Compute species/selected-center padding ratio for vectorized layout.
+        pad_ratio = 4.0
         if type_counts is not None:
             counts_arr = [int(c) for c in type_counts]
             active_counts = [c for c in counts_arr if c > 0]
-            if len(active_counts) >= 3:
+            if active_counts:
                 max_c = max(active_counts)
                 vec_centers = len(counts_arr) * max_c
                 if nsel is not None:
                     sel_centers = sum(counts_arr[int(t)] for t in nsel if 0 <= int(t) < len(counts_arr))
                 else:
                     sel_centers = sum(active_counts)
-                if vec_centers > 0 and sel_centers <= int(0.45 * vec_centers):
-                    return "blocked"
+                if sel_centers > 0 and vec_centers > 0:
+                    pad_ratio = float(vec_centers) / float(sel_centers)
+                    if len(active_counts) >= 3 and sel_centers <= int(0.45 * vec_centers):
+                        return "blocked"
+        # Compare extra compilation time with cumulative savings per step.
+        delta_compile_s = 28.0 * max(1, int(n_compositions))
+        delta_step_s = max(1e-5, 0.00040 * (4.0 / max(4.0, pad_ratio)))
+        break_even_steps = int(delta_compile_s / delta_step_s)
+        if steps is not None and int(steps) < break_even_steps:
+            return "blocked"
         return "vectorized"
     if single_device and is_atomic and not mp and inspect_device(device).compute_capability < (8, 0):
         return "native"
@@ -332,6 +339,16 @@ def select_submodel_plan(
     if not use_mp:
         if ffi_ready and is_compressed and c_dim <= 256:
             peak_bytes = n_sel_centers * x_dim * c_dim * itemsize
+            peak_bytes = calibrated_peak_vram_bytes(
+                n_total=sum(counts), m_total=m_total, reason="cuda_compressed_radial",
+                raw_activation_bytes=peak_bytes, itemsize=itemsize, device=device,
+            )
+            # Fused kernels already avoid pair buffers. A dense fallback would cost more.
+            if peak_bytes > 0.9 * profile.available_vram_bytes:
+                raise MemoryError(
+                    f"Estimated CUDA peak {peak_bytes} bytes exceeds 90% of "
+                    f"{profile.available_vram_bytes} available bytes. Reduce system size or free GPU memory."
+                )
             return SubmodelExecutionPlan(
                 layout="fused",
                 use_cuda_ffi=True,
@@ -352,8 +369,8 @@ def select_submodel_plan(
         if (
             requested == "auto"
             and is_compressed
-            and n_sel_centers * max(1, m_total) >= 120_000
-            and (native_copies == 1 or native_copies * native_radial_bytes <= native_safe_limit)
+            and n_sel_centers * max(1, m_total) >= 120000
+            and native_copies * native_radial_bytes <= native_safe_limit
         ):
             return SubmodelExecutionPlan(
                 layout="native",
@@ -366,11 +383,11 @@ def select_submodel_plan(
                 direct_species_fitting=direct_species_fitting,
                 m_total=m_total,
                 padding_ratio=padding_ratio,
-                estimated_peak_bytes=native_radial_bytes if native_copies > 1 else 0,
+                estimated_peak_bytes=native_radial_bytes,
                 reason="auto_pure_jax_compressed_native",
             )
 
-        # Pure-JAX or float64 radial descriptor: size batch to fit comfortably in VRAM without tiny tiles.
+        # Bound radial batches by the available activation memory.
         desc_batch = min(max(1, n_sel_centers), max(256, min(8192, vram_budget // bytes_per_center)))
         peak_bytes = min(max(1, n_sel_centers), desc_batch) * bytes_per_center
         return SubmodelExecutionPlan(
@@ -394,27 +411,33 @@ def select_submodel_plan(
     mp_max_w = max(mp_widths)
     e_dim = int(mp_widths[0])
 
-    # Fully fused CUDA Stage-3 kernel handles uniform width E in {32, 64} up to 4 layers
-    # with zero (N, M, E) HBM pair buffers and zero rematerialization overhead.
+    # Fused Stage 3 avoids storing the full pair tensor.
     cuda_stage3_ok = (
         allow_cuda_stage3
         and ffi_ready
         and use_cuda_mp
         and is_compressed
         and len(set(mp_widths)) == 1
-        and e_dim in (32, 64)
+        and e_dim in (32, 64, 128)
         and 1 <= mp_layers <= 4
     )
     if cuda_stage3_ok and mp_checkpoint_override is None and mp_tile_override is None:
-        # Fused CUDA Stage-3 avoids O(N * M * E) HBM pair buffers completely, making it
-        # it preferable when the remaining allocator budget is small.
-        # Never reject Stage-3 in favor of higher-memory unfused or native fallbacks.
         n_total = int(sum(counts))
         peak_bytes = (
             n_total * 4 * (2 * c_dim) * itemsize
             + n_total * max(1, len(sel_types)) * 4 * e_dim * itemsize
             + n_sel_centers * x_dim * e_dim * itemsize
         )
+        peak_bytes = calibrated_peak_vram_bytes(
+            n_total=sum(counts), m_total=m_total, reason="cuda_fused_mp_stage3",
+            raw_activation_bytes=peak_bytes, itemsize=itemsize, device=device,
+        )
+        # Fused kernels already avoid pair buffers. A dense fallback would cost more.
+        if peak_bytes > 0.9 * profile.available_vram_bytes:
+            raise MemoryError(
+                f"Estimated CUDA peak {peak_bytes} bytes exceeds 90% of "
+                f"{profile.available_vram_bytes} available bytes. Reduce system size or free GPU memory."
+            )
         return SubmodelExecutionPlan(
             layout="fused",
             use_cuda_ffi=True,
@@ -467,15 +490,14 @@ def select_submodel_plan(
     desc_batch = max(256, min(max(1, sum(counts)), min(8192, max(256, vram_budget // bytes_per_center_s1))))
 
     # Pure-JAX MP without CUDA frontend must gather degree-5 polynomial tables (B, M, 6, E).
-    # Prefer native compressed custom-JVP when it fits safely in available VRAM; otherwise
-    # keep tiled chk_full so extreme systems degrade gracefully in memory instead of OOMing.
+    # Keep the tiled path when the native descriptor exceeds the memory budget.
     if requested == "auto" and not cuda_frontend_ok:
         total_pair_slots = n_sel_centers * max(1, m_total)
         # Stage 1 processes all atoms, including unselected Wannier sources.
         activation_bytes = native_mp_bytes
         if native_copies > 1:
             activation_bytes += sum(counts) * bytes_per_center_s1
-        if (is_compressed or total_pair_slots >= 120_000) and native_copies * activation_bytes <= native_safe_limit:
+        if (is_compressed or total_pair_slots >= 120000) and native_copies * activation_bytes <= native_safe_limit:
             return SubmodelExecutionPlan(
                 layout="native",
                 use_cuda_ffi=False,
@@ -490,9 +512,7 @@ def select_submodel_plan(
                 estimated_peak_bytes=activation_bytes,
                 reason="auto_native_large_pure_jax_mp",
             )
-    # When CUDA frontend is active (e.g. e_dim > 64 or non-uniform MP widths) and uncheckpointed
-    # Stage-3 exceeds budget: only prefer native on pre-Ampere GPUs if native actually fits in
-    # memory; when VRAM is constrained or on sm_80+, tiled chk_full uses ~4x less VRAM.
+    # On older GPUs, prefer native execution only when its activations fit.
     if (
         requested == "auto"
         and cuda_frontend_ok
@@ -543,9 +563,11 @@ def pimd_batch_size(n_bead, models, plans, n_atoms, dtype, box, device):
     """
     from .utils import get_p3mlr_grid_size
 
-    # CUDA descriptor and MP calls have no batching rule. A scalar map
-    # also bounds dense native activations in mixed DPLR plans.
-    if any(plan.use_cuda_ffi or plan.layout == "native" for plan in plans.values()):
+    if any(plan.layout == "native" for plan in plans.values()):
+        return 1
+    cuda = any(plan.use_cuda_ffi for plan in plans.values())
+    # Local DP and Wannier descriptors can share a graph. Meshes remain separate.
+    if cuda and any(model.params["type"] not in ("energy", "dplr", "atomic") for model in models):
         return 1
 
     itemsize = np.dtype(dtype).itemsize
@@ -563,7 +585,13 @@ def pimd_batch_size(n_bead, models, plans, n_atoms, dtype, box, device):
             grid = get_p3mlr_grid_size(box, params["dplr_beta"], params["dplr_resolution"])
             per_bead += 16 * itemsize * int(np.prod(grid))
 
-    return min(n_bead, max(1, budget // max(1, per_bead)))
+    limit = min(n_bead, max(1, budget // max(1, per_bead)))
+    if cuda:
+        # Keep chunk shapes identical and avoid compiling a second tail graph.
+        limit = min(limit, max(1, 8192 // n_atoms))
+        while n_bead % limit:
+            limit -= 1
+    return limit
 
 
 def potential_layout(
@@ -628,20 +656,94 @@ def enable_compilation_cache(directory: str | Path) -> None:
         jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
 
 
-def md_compiler_options(*, one_shot: bool = False) -> dict[str, int] | None:
-    """Return per-JIT XLA compiler options without touching process-global XLA_FLAGS.
+def calibrated_peak_vram_bytes(
+    *,
+    n_total: int,
+    m_total: int,
+    reason: str,
+    raw_activation_bytes: int,
+    itemsize: int,
+    device: Any = None,
+    mesh_grid_points: int = 0,
+    n_submodels: int = 1,
+) -> int:
+    """Estimate total GPU peak VRAM including workspace, neighbor lists, fitting, and mesh.
 
-    On CUDA backends, skipping GEMM autotuning eliminates large compile pauses
-    for top-level MD/evaluation graphs while preserving steady-state throughput.
+    Empirically calibrated against 39 RTX 4090 / P100 GPU probes (median est/obs ~1.18x)
+    to guard against silent OOM at extreme atom counts or fragmented memory limits.
+    """
+    profile = inspect_device(device)
+    base_bytes = (320 if profile.compute_capability >= (8, 0) else 125) * (1024 ** 2)
+    extra_submodel_bytes = max(0, int(n_submodels) - 1) * 40 * (1024 ** 2)
+    nl_fit_bytes = int(n_total * (m_total * 32 + 16384))
+    mesh_bytes = int(16 * mesh_grid_points * itemsize) if mesh_grid_points > 0 else 0
+    if reason in ("cuda_compressed_radial", "cuda_fused_mp_stage3"):
+        act_term = int(1.5 * raw_activation_bytes)
+    elif reason == "mp_gemm_chk_none":
+        act_term = int(0.85 * raw_activation_bytes)
+    elif reason in ("mp_gemm_chk_full", "mp_gemm_chk_selective"):
+        act_term = int(0.72 * raw_activation_bytes)
+    elif reason == "jax_radial_descriptor":
+        act_term = int(0.55 * raw_activation_bytes)
+    elif reason == "auto_native_large_pure_jax_mp":
+        act_term = int(0.50 * raw_activation_bytes)
+    else:
+        act_term = int(0.25 * raw_activation_bytes)
+    return base_bytes + extra_submodel_bytes + nl_fit_bytes + act_term + mesh_bytes
+
+
+def md_compiler_options(
+    *,
+    one_shot: bool = False,
+    any_cuda_fused: bool = False,
+    any_native: bool = True,
+    expected_steps: int | None = None,
+    n_atoms: int = 0,
+    cuda_workload: str | None = None,
+) -> dict[str, int] | None:
+    """Select per-JIT tuning, with None explicitly requesting XLA defaults.
+
+    Use cold-start estimates even if a persistent cache directory exists.
+    The 4090 exceptions apply only to comparable classical CUDA workloads.
     """
     if jax.default_backend() not in ("gpu", "cuda"):
         return None
+    disabled = {"xla_gpu_autotune_level": 0}
     if one_shot:
-        return {"xla_gpu_autotune_level": 0}
+        return disabled
+    override = os.environ.get("DEEPMD_JAX_MD_AUTOTUNE_LEVEL", "").strip().lower()
+    if override in ("default", "none", "auto_xla"):
+        return None
+    if override:
+        if override not in ("0", "1", "2", "3", "4"):
+            raise ValueError("DEEPMD_JAX_MD_AUTOTUNE_LEVEL must be default or 0 through 4")
+        return {"xla_gpu_autotune_level": int(override)}
+
     device = inspect_device()
-    if device.compute_capability >= (6, 0):
-        return {"xla_gpu_autotune_level": 0}
-    return None
+    if device.compute_capability < (6, 0):
+        return None
+    if device.compute_capability < (8, 0) or expected_steps is None:
+        return disabled
+
+    fused_only = any_cuda_fused and not any_native
+    threshold = 200000 if fused_only else 500000
+    tuned = None
+    if fused_only and "4090" in device.device_kind:
+        # Approximate cold break-even = additional startup / time saved per step.
+        # Keep the measured 1k and 10k regimes separate; do not extrapolate to MP+DPLR.
+        if 750 <= n_atoms <= 1250:
+            if cuda_workload == "radial":
+                threshold = 400000
+                tuned = {"xla_gpu_autotune_level": 2}
+            elif cuda_workload == "dplr":
+                threshold = 800000
+                tuned = {"xla_gpu_autotune_level": 1}
+            elif cuda_workload == "mp":
+                threshold = 1100000
+                tuned = {"xla_gpu_autotune_level": 1}
+        elif 8000 <= n_atoms <= 12000 and cuda_workload == "radial":
+            threshold = 60000
+    return tuned if expected_steps >= threshold else disabled
 
 
 def maybe_enable_env_compilation_cache() -> None:

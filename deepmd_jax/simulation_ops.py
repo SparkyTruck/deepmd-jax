@@ -275,6 +275,23 @@ def pack_spatial_neighbors_from_typed(
     return flat_spatial, spatial_perm, spatial_inv_perm
 
 
+def merge_bead_neighbors(flat, permutation, types, ntypes, capacities):
+    """Combine bead-local spatial rows into one species-major graph with no cross-bead edges."""
+    beads, atoms, width = flat.shape
+    combined_types = np.tile(types, beads)
+    meta = get_static_neighbor_metadata(combined_types, ntypes, capacities)
+    # Spatial rows are already grouped by species within each bead.
+    order = np.argsort(np.tile(np.sort(types), beads), kind="stable")
+    inverse = jnp.asarray(np.argsort(order), dtype=jnp.int32)
+    offsets = jnp.arange(beads, dtype=jnp.int32)[:, None] * atoms
+    original = (permutation + offsets).reshape(-1)[order]
+    valid = (flat >= 0) & (flat < atoms)
+    local = jnp.where(valid, flat, 0) + offsets[..., None]
+    targets = jnp.where(valid, inverse[local], beads * atoms)
+    rows = targets.reshape(beads * atoms, width)[order]
+    return SpatialFlatNeighbors(rows, original, jnp.argsort(original)), meta
+
+
 def extract_spatial_neighbors(
     neighbors: Any,
     types: np.ndarray,
@@ -505,7 +522,7 @@ def p3m_tsc_spread(
         Real-space charge density grid of shape ``(Mx, My, Mz)``.
     """
     mx, my, mz = (int(m) for m in grid_shape)
-    stencil = jnp.array([-1, 0, 1], dtype=jnp.int32)
+    stencil = np.array([-1, 0, 1], dtype=np.int32)
 
     @jax.custom_vjp
     def _spread(f_coord: jax.Array, q_vec: jax.Array) -> jax.Array:
@@ -717,8 +734,12 @@ def fused_compressed_descriptor(
 
         pair = c_group[:, None] * n_nbr_types + slot_types_dev[None, :]
 
+        # Rematerialized bead maps cannot capture traced endpoint slopes in a custom VJP.
+        tables = (bounds, coefficients, knot_hi, knot_lo, slopes)
+
         @jax.custom_vjp
-        def eval_poly(u_in: jax.Array, act_mask: jax.Array, p_idx: jax.Array) -> jax.Array:
+        def eval_poly(u_in: jax.Array, act_mask: jax.Array, p_idx: jax.Array, data) -> jax.Array:
+            bounds, coefficients, knot_hi, knot_lo, slopes = data
             tbl = bounds[p_idx]
             bounded = jnp.where(u_in > tbl[..., 1], tbl[..., 1], u_in)
             b_idx = jnp.clip(((bounded - tbl[..., 0]) / tbl[..., 2]).astype(jnp.int32), 0, packed_tables.ngrids - 1)
@@ -732,11 +753,12 @@ def fused_compressed_descriptor(
             excess = jnp.where(act_mask, u_in - bounded, 0.0)
             return poly_acc + excess[..., None] * slopes[p_idx]
 
-        def eval_poly_fwd(u_in: jax.Array, act_mask: jax.Array, p_idx: jax.Array):
-            return eval_poly(u_in, act_mask, p_idx), (u_in, act_mask, p_idx)
+        def eval_poly_fwd(u_in: jax.Array, act_mask: jax.Array, p_idx: jax.Array, data):
+            return eval_poly(u_in, act_mask, p_idx, data), (u_in, act_mask, p_idx, data)
 
         def eval_poly_bwd(res, g_poly: jax.Array):
-            u_in, act_mask, p_idx = res
+            u_in, act_mask, p_idx, data = res
+            bounds, coefficients, knot_hi, knot_lo, _ = data
             tbl = bounds[p_idx]
             bounded = jnp.where(u_in > tbl[..., 1], tbl[..., 1], u_in)
             b_idx = jnp.clip(((bounded - tbl[..., 0]) / tbl[..., 2]).astype(jnp.int32), 0, packed_tables.ngrids - 1)
@@ -746,10 +768,10 @@ def fused_compressed_descriptor(
             for deg, factor in ((1, 4.0), (2, 3.0), (3, 2.0), (4, 1.0)):
                 dp = dp * off + factor * coefficients[p_idx, b_idx, deg]
             g_u = jnp.where(act_mask, jnp.sum(g_poly * dp, axis=-1), 0.0)
-            return g_u, None, None
+            return g_u, None, None, None
 
         eval_poly.defvjp(eval_poly_fwd, eval_poly_bwd)
-        polynomial = eval_poly(value, active, pair)
+        polynomial = eval_poly(value, active, pair, tables)
 
         direction = delta * inv_radius[..., None]
         matrix = environment_matrix(radial * scale, direction.swapaxes(1, 2), use_2nd)
@@ -758,9 +780,9 @@ def fused_compressed_descriptor(
     if batch_size is not None and batch_size > 0:
         batch = max(1, int(batch_size))
     elif meta.ntypes <= 2 and dtype == jnp.float32:
-        batch = max(1, min(4096, 32_000_000 // max(1, meta.m_total * w_dim)))
+        batch = max(1, min(4096, 32000000 // max(1, meta.m_total * w_dim)))
     else:
-        batch = max(1, min(512, 8_000_000 // max(1, meta.m_total * w_dim)))
+        batch = max(1, min(512, 8000000 // max(1, meta.m_total * w_dim)))
     rows_iota = jnp.arange(n_centers, dtype=jnp.int32)
     if batch >= n_centers:
         return contract(rows_iota)
@@ -1324,7 +1346,7 @@ def build_fast_dp_or_mp_predictor(
             for z_idx in range(z_count)
         ]
 
-        mp_uniform_width = len(set(mp_widths)) == 1 and e_dim in (32, 64) and 1 <= len(mp_widths) <= 4
+        mp_uniform_width = len(set(mp_widths)) == 1 and e_dim in (32, 64, 128) and 1 <= len(mp_widths) <= 4
         mp_stage3_packed: list[list[tuple[jax.Array, jax.Array, jax.Array] | None]] = [
             [None for _ in range(y_count)] for _ in range(z_count)
         ]
@@ -1431,26 +1453,38 @@ def build_fast_dp_or_mp_predictor(
             use_ffi_stage1 = (
                 operators is not sys.modules[__name__]
                 and dtype == jnp.float32
-                and tables_moments_dev.w_dim <= 256
             )
             stage1_ops = operators if use_ffi_stage1 else sys.modules[__name__]
-            moments_n4b = stage1_ops.fused_compressed_descriptor(
-                coord,
-                None,
-                box,
-                spatial_nbrs,
-                meta,
-                tables_moments_dev,
-                rcut,
-                nnbrs,
-                use_2nd=False,
-                strict_bounds=False,
-                is_ortho=is_ortho,
-                center_rows_np=all_rows_dev,
-                center_group_np=sorted_valid_pos_dev,
-                slot_nbr_types_np=slot_valid_dev,
-                batch_size=desc_batch_override,
-            )
+
+            def evaluate_moments(tables):
+                return stage1_ops.fused_compressed_descriptor(
+                    coord,
+                    None,
+                    box,
+                    spatial_nbrs,
+                    meta,
+                    tables,
+                    rcut,
+                    nnbrs,
+                    use_2nd=False,
+                    strict_bounds=False,
+                    is_ortho=is_ortho,
+                    center_rows_np=all_rows_dev,
+                    center_group_np=sorted_valid_pos_dev,
+                    slot_nbr_types_np=slot_valid_dev,
+                    batch_size=desc_batch_override,
+                )
+
+            if use_ffi_stage1 and tables_moments_dev.w_dim > 256:
+                # Each polynomial channel is independent before the moment projection.
+                parts = []
+                for start in range(0, tables_moments_dev.w_dim, 256):
+                    poly = tables_moments_dev.poly_table[..., start:start + 256]
+                    tables = tables_moments_dev._replace(poly_table=poly, w_dim=poly.shape[-1])
+                    parts.append(evaluate_moments(tables))
+                moments_n4b = jnp.concatenate(parts, axis=-1)
+            else:
+                moments_n4b = evaluate_moments(tables_moments_dev)
         else:
             moments_n4b = uncompressed_radial_descriptor(
                 coord=coord,
@@ -1574,7 +1608,7 @@ def build_fast_dp_or_mp_predictor(
                 chk_mode = "none"
             else:
                 elements_per_center = max(1, meta.m_total * max(mp_widths))
-                tile_size = min(count_z, max(128, 64_000_000 // elements_per_center))
+                tile_size = min(count_z, max(128, 64000000 // elements_per_center))
                 chk_mode = "none" if tile_size >= count_z else "full"
 
             def eval_mp_tile(

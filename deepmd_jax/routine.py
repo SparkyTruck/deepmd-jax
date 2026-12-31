@@ -292,7 +292,7 @@ def npt_nose_hoover(
 
     def sinhx_x(x):
         return (1 + x ** 2 / 6 + x ** 4 / 120 + x ** 6 / 5040
-                + x ** 8 / 362_880 + x ** 10 / 39_916_800)
+                + x ** 8 / 362880 + x ** 10 / 39916800)
 
     def exp_iL1(box, R, V, V_b, **kwargs):
         # Position scales only along axes in moving groups.

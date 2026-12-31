@@ -25,10 +25,10 @@ class DPModel(nn.Module):
         if nbrs_nm is not None:
             nbrs_nm = [[nbrs_nm[i][j] for j in valid_types] for i in valid_types]
             type_count_new = [-(-type_count[i]//K) for i in range(len(type_count))]
-            mask = jnp.ones_like(coord[:,0]) if K == 1 else get_mask_by_device(type_count)
+            mask = jnp.ones_like(coord[:, 0]) if K == 1 else get_mask_by_device(type_count)
             return coord, type_count_new, mask, compress, K, nsel, nbrs_nm, order_nm
         else:
-            return coord, type_count, jnp.ones_like(coord[:,0]), compress, 1, nsel, None, None
+            return coord, type_count, jnp.ones_like(coord[:, 0]), compress, 1, nsel, None, None
             
     @nn.compact
     def __call__(self, coord_N3, box_33, static_args, nbrs_nm=None):
@@ -49,12 +49,14 @@ class DPModel(nn.Module):
         if not packed and nbrs_nm is None and static_args.get('use_neighborlist', False):
             type_idx = tuple(static_args['type_idx'])
             type_count = tuple(np.bincount(type_idx, minlength=self.params['ntypes']))
-            nbrs_nm = get_neighbor_list(lax.stop_gradient(coord_N3),
-                                        lax.stop_gradient(box_33),
-                                        type_idx, type_count, self.params['rcut'],
-                                        static_args['max_nbrs'])
+            nbrs_nm = get_neighbor_list(
+                lax.stop_gradient(coord_N3), lax.stop_gradient(box_33), type_idx, type_count,
+                self.params['rcut'], static_args['max_nbrs'],
+            )
         # prepare input parameters
-        coord_N3, type_count, mask, compress, K, nsel, nbrs_nm, order_nm = self.get_input(coord_N3, static_args, nbrs_nm)
+        coord_N3, type_count, mask, compress, K, nsel, nbrs_nm, order_nm = self.get_input(
+            coord_N3, static_args, nbrs_nm,
+        )
         A = self.params['axis']
         stacked = 'stacked_embedding_net_0' in self.variables.get('params', {})
         batched = stacked or (initializing and self.params.get('batch_types', False) and not native
@@ -62,25 +64,27 @@ class DPModel(nn.Module):
         if runtime is not None:
             mask = runtime[1]
         if packed and not initializing:
-            features = vectorized_descriptor(self.params, self.variables, coord_N3, box_33, type_count,
-                                              capacities, nbrs_nm, nsel, K, None if runtime is None else mask)
+            features = vectorized_descriptor(
+                self.params, self.variables, coord_N3, box_33, type_count, capacities, nbrs_nm, nsel, K,
+                None if runtime is None else mask,
+            )
             T_NselXW = features / self.params['Nnbrs']
         elif packed:
             features = packed_descriptor(coord_N3, box_33, type_count, self.params, capacities, nbrs_nm)
             T_NselXW = features / self.params['Nnbrs']
         else:
             # compute relative coordinates x_3NM, distance r_NM, s(r) and normalized s(r)
-            x_n3m, r_nm = get_relative_coord(coord_N3, box_33, type_count, static_args.get('lattice',None), nbrs_nm, K)
+            x_n3m, r_nm = get_relative_coord(coord_N3, box_33, type_count, static_args.get('lattice', None), nbrs_nm, K)
             sr_nm = [[sr(r, self.params['rcut']) for r in R] for R in r_nm]
-            sr_norm_nm = [[r/std for r in R] for R,std in zip(sr_nm,self.params['sr_std'])]
-            sr_centernorm_nm = [[(r-mean)/std for r in R] for R,mean,std in
-                                zip(sr_nm,self.params['sr_mean'],self.params['sr_std'])]
+            sr_norm_nm = [[r/std for r in R] for R, std in zip(sr_nm, self.params['sr_std'])]
+            sr_centernorm_nm = [[(r-mean)/std for r in R] for R, mean, std in
+                                zip(sr_nm, self.params['sr_mean'], self.params['sr_std'])]
             # environment matrix: sr_norm_nm (0th-order), R_n3m (1st-order), R2_n6m (2nd-order)
-            x_norm_n3m = [[x/(r+1e-16)[:,None] for x,r in zip(X,R)] for X,R in zip(x_n3m,r_nm)]
-            R_n3m = [[3**0.5 * sr[:,None] * x for sr,x in zip(SR,X)] for SR,X in zip(sr_norm_nm,x_norm_n3m)]
-            R_n4m = [[concat([sr[:,None],r], axis=1) for sr,r in zip(SR,R)] for SR,R in zip(sr_norm_nm,R_n3m)]
-            R_nselXm = [[environment_matrix(sr,x,self.params['use_2nd']) for sr,x
-                        in zip(sr_norm_nm[i],x_norm_n3m[i])] for i in nsel]
+            x_norm_n3m = [[x/(r+1e-16)[:, None] for x, r in zip(X, R)] for X, R in zip(x_n3m, r_nm)]
+            R_n3m = [[3**0.5 * sr[:, None] * x for sr, x in zip(SR, X)] for SR, X in zip(sr_norm_nm, x_norm_n3m)]
+            R_n4m = [[concat([sr[:, None], r], axis=1) for sr, r in zip(SR, R)] for SR, R in zip(sr_norm_nm, R_n3m)]
+            R_nselXm = [[environment_matrix(sr, x, self.params['use_2nd']) for sr, x
+                        in zip(sr_norm_nm[i], x_norm_n3m[i])] for i in nsel]
             radial_net = embedding_net
             # compute embedding net and atomic features T
             if not self.params.get('use_mp', False): # original DP without message passing
@@ -95,45 +99,45 @@ class DPModel(nn.Module):
                 T_NselXW = features / self.params['Nnbrs']
             else: # Message Passing: Compute atomic features T; linear transform, add into F; Y=#types; B=2C, D=4C
                 C, E = self.params['embed_widths'][-1], self.params['embedMP_widths'][0]
-                embed_nselmE = [[radial_net(self.params['embed_widths']+(E,), out_linear_only=True)(sr[:,:,None],
+                embed_nselmE = [[radial_net(self.params['embed_widths']+(E,), out_linear_only=True)(sr[:, :, None],
                                 compress) for sr in sr_centernorm_nm[nsel[i]]] for i in range(len(nsel))]
-                embed_2_nmC = [[[radial_net(self.params['embed_widths'])(sr[:,:,None],compress) for sr in SR]
+                embed_2_nmC = [[[radial_net(self.params['embed_widths'])(sr[:, :, None], compress) for sr in SR]
                                 for SR in sr_centernorm_nm] for _ in range(2)]
-                T_n4B = [sum([embedding_accumulate(r4,concat([e0,e1],axis=-1)) for r4,e0,e1 in zip(R4,E0,E1)])
-                          / self.params['Nnbrs'] for R4,E0,E1 in zip(R_n4m,embed_2_nmC[0],embed_2_nmC[1])]
-                T_2_n4C = [[t[...,k*C:(k+1)*C] for t in T_n4B] for k in range(2)]
-                T_nD = [(t[:,:,None]*t[:,:,:4,None]).sum(1).reshape(-1,4*C) for t in T_2_n4C[0]]
-                T_n3C = [t[:,1:] for t in T_2_n4C[0]]
-                def get_F_args(i,j):
-                    S_n1E = linear_norm(E)(T_nD[i])[:,None]
+                T_n4B = [sum([embedding_accumulate(r4, concat([e0, e1], axis=-1)) for r4, e0, e1 in zip(R4, E0, E1)])
+                          / self.params['Nnbrs'] for R4, E0, E1 in zip(R_n4m, embed_2_nmC[0], embed_2_nmC[1])]
+                T_2_n4C = [[t[..., k*C:(k+1)*C] for t in T_n4B] for k in range(2)]
+                T_nD = [(t[:, :, None]*t[:, :, :4, None]).sum(1).reshape(-1, 4*C) for t in T_2_n4C[0]]
+                T_n3C = [t[:, 1:] for t in T_2_n4C[0]]
+                def get_F_args(i, j):
+                    S_n1E = linear_norm(E)(T_nD[i])[:, None]
                     W_DE, norm_s_1 = linear_norm(E)(T_nD[j], params_only=True)
-                    V_n31E = linear_norm(E)(T_n3C[i])[:,:,None]
+                    V_n31E = linear_norm(E)(T_n3C[i])[:, :, None]
                     W_CE, norm_v_1 = linear_norm(E)(T_n3C[j], params_only=True)
                     scale = self.param('layer_norm_%d_%d' % (i, j), ones_init, (1,))**2 if self.params['atomic'] else 1
                     neighbors = nbrs_nm[i][j] if nbrs_nm is not None else None
                     order = order_nm[i][j] if order_nm is not None else None
                     return (W_DE, norm_s_1, W_CE, norm_v_1, neighbors, order, R_n3m[i][j], S_n1E, V_n31E), scale
-                args_nselY = [[get_F_args(i,j) for j in range(len(type_count))] for i in nsel]
-                F_Ynsel = [message_fields(t,[a[j][0] for a in args_nselY],K) for j,t in enumerate(T_2_n4C[1])]
-                F_nselmE = [[(F_Ynsel[j][i]+emb)*args_nselY[i][j][1] for j,emb in enumerate(EMB)]
-                             for i,EMB in enumerate(embed_nselmE)]
+                args_nselY = [[get_F_args(i, j) for j in range(len(type_count))] for i in nsel]
+                F_Ynsel = [message_fields(t, [a[j][0] for a in args_nselY], K) for j, t in enumerate(T_2_n4C[1])]
+                F_nselmE = [[(F_Ynsel[j][i]+emb)*args_nselY[i][j][1] for j, emb in enumerate(EMB)]
+                             for i, EMB in enumerate(embed_nselmE)]
                 T_NselXW = concat([sum([embedding_net(self.params['embedMP_widths'], in_bias_only=True,
-                            dt_layers=range(2,len(self.params['embedMP_widths'])))(f, reducer=rx)
-                            for f,rx in zip(F,RX)]) for F,RX in zip(F_nselmE, R_nselXm)],K=K) / self.params['Nnbrs']
+                            dt_layers=range(2, len(self.params['embedMP_widths'])))(f, reducer=rx)
+                            for f, rx in zip(F, RX)]) for F, RX in zip(F_nselmE, R_nselXm)], K=K) / self.params['Nnbrs']
 
         # compute fitting net with input G = T @ T_sub; energy is sum of output; A for any axis dimension
         T_NselW, T_Nsel3W, T_Nsel6W = T_NselXW[:,0]+self.param('Tbias',zeros_init,T_NselXW.shape[-1:]), T_NselXW[:,1:4], T_NselXW[:,4:] 
-        G_NselAW = invariant_features(T_NselW,T_Nsel3W,T_Nsel6W,A,self.params['use_2nd'])
+        G_NselAW = invariant_features(T_NselW, T_Nsel3W, T_Nsel6W, A, self.params['use_2nd'])
         debug = T_NselXW
         if not self.params['atomic']: # Energy prediction
-            G_list = split(G_NselAW.reshape(G_NselAW.shape[0],-1),type_count,0,K=K)
+            G_list = split(G_NselAW.reshape(G_NselAW.shape[0], -1), type_count, 0, K=K)
             if batched:
                 fit_n1 = stacked_fitting_net(tuple(self.params['fit_widths']))(G_list)
             elif packed:
                 fit_n1 = apply_type_fitting(self.variables['params'], G_list, self.params['fit_widths'], True)
             else:
                 fit_n1 = [fitting_net(self.params['fit_widths'])(G) for G in G_list]
-            pred = (mask * concat([f[:,0]+Eb for f,Eb in zip(fit_n1,self.params['Ebias'])], K=K)).sum()
+            pred = (mask * concat([f[:, 0]+Eb for f, Eb in zip(fit_n1, self.params['Ebias'])], K=K)).sum()
         else: # Atomic prediction
             out_norm = np.broadcast_to(self.params['out_norm'], (self.params['ntypes'],))
             sel_count = [type_count[i] for i in nsel]
@@ -156,7 +160,7 @@ class DPModel(nn.Module):
             pred = pred[atomic_inverse_perm(static_args['type_idx'], self.params['nsel'])]
             if self.params['type'] == 'atomic_t2': # tensor_6to9
                 s = 2**-0.5
-                pred = pred[:, [0,4,3,4,1,5,3,5,2]] * jnp.array([1,s,s,s,1,s,s,s,1])
+                pred = pred[:, [0, 4, 3, 4, 1, 5, 3, 5, 2]] * jnp.array([1, s, s, s, 1, s, s, s, 1])
         return (pred if self.params['atomic'] else pred * self.params['out_norm']), debug
 
     def energy(self, variables, coord_N3, box_33, static_args, nbrs_nm=None):
@@ -164,12 +168,14 @@ class DPModel(nn.Module):
         return pred
 
     def energy_and_force(self, variables, coord_N3, box_33, static_args, nbrs_nm=None):
-        (pred, _), g = value_and_grad(self.apply, argnums=1, has_aux=True)(variables, coord_N3, box_33, static_args, nbrs_nm)
+        (pred, _), g = value_and_grad(self.apply, argnums=1, has_aux=True)(
+            variables, coord_N3, box_33, static_args, nbrs_nm,
+        )
         return pred, -g
 
     def energy_force_virial(self, variables, coord_N3, box_33, static_args, nbrs_nm=None):
         '''Configurational virial in eV; row-vector cell, stress = -virial / volume.'''
-        e, (g_N3, g_33) = value_and_grad(self.energy, argnums=(1,2))(variables, coord_N3, box_33, static_args, nbrs_nm)
+        e, (g_N3, g_33) = value_and_grad(self.energy, argnums=(1, 2))(variables, coord_N3, box_33, static_args, nbrs_nm)
         return e, -g_N3, -g_N3.T @ coord_N3 - g_33.T @ box_33
     
     def wc_predict(self, variables, coord_N3, box_33, static_args, nbrs_nm=None):
@@ -183,7 +189,9 @@ class DPModel(nn.Module):
                 if 'runtime' in batch_data:
                     static_args = dict(static_args, runtime=batch_data['runtime'])
                 predict = self.energy_force_virial if 'v' in pref else self.energy_and_force
-                e, f, *v = vmap(predict, (None, 0, 0, None))(variables, batch_data['coord'], batch_data['box'], static_args)
+                e, f, *v = vmap(predict, (None, 0, 0, None))(
+                    variables, batch_data['coord'], batch_data['box'], static_args,
+                )
                 padded = 'padded_atoms' in static_args
                 atoms = batch_data['runtime'][-1] if padded else f.shape[1]
                 if order == 'l2':
@@ -197,10 +205,10 @@ class DPModel(nn.Module):
                     # Ghost forces and labels are zero. Normalize over physical atoms only.
                     lf = lf * f.shape[1] / atoms
                 if 'v' in pref:
-                    sq = ((batch_data['virial'] - v[0])**2).mean((1,2)) / atoms**2
+                    sq = ((batch_data['virial'] - v[0])**2).mean((1, 2)) / atoms**2
                     lv = sq.mean() if order == 'l2' else jnp.where(sq > 0, jnp.sqrt(jnp.where(sq > 0, sq, 1.)), 0.).mean()
                 losses = (le, lf, lv) if 'v' in pref else (le, lf)
-                return sum(pref[q]**(1 if order == 'l2' else .5)*l for q,l in zip('efv',losses)), losses
+                return sum(pref[q]**(1 if order == 'l2' else .5)*l for q, l in zip('efv', losses)), losses
             loss_and_grad = value_and_grad(loss_ef, has_aux=True)
             return loss_ef, loss_and_grad
         else:
@@ -312,8 +320,10 @@ def message_descriptor(config, params, radial, matrix, selected, neighbors):
     if config["atomic"]:
         norms = jnp.stack([params[f"layer_norm_{i}_{j}"] for i in selected for j in range(types)])
         field *= norms.reshape(len(selected), types, 1, 1, 1) ** 2
-    messages = apply_pair_network(params, pairs + 2 * types ** 2, message_widths, field, in_bias_only=True,
-                             dt_layers=tuple(range(2, len(message_widths))))
+    messages = apply_pair_network(
+        params, pairs + 2 * types ** 2, message_widths, field, in_bias_only=True,
+        dt_layers=tuple(range(2, len(message_widths))),
+    )
     return jnp.einsum("abnxm,abnmc->anxc", matrix[selected], messages)
 
 
@@ -331,8 +341,9 @@ def vectorized_descriptor(config, variables, coord, box, counts, capacities, nei
                                constant_values=int(counts[j])) for j, entry in enumerate(row)])
             for row in neighbors
         ])
-    delta, radius, slots = packed_pairs(coord, box, counts, config["rcut"], capacities, neighbors,
-                                        return_slots=True, atom_mask=valid)
+    delta, radius, slots = packed_pairs(
+        coord, box, counts, config["rcut"], capacities, neighbors, return_slots=True, atom_mask=valid,
+    )
     radial = sr(radius, config["rcut"])
     scale = jnp.asarray(config["sr_std"])[:, None, None, None]
     directions = (delta / (radius[..., None] + 1e-16)).swapaxes(-1, -2)
@@ -354,7 +365,6 @@ def vectorized_descriptor(config, variables, coord, box, counts, capacities, nei
     if devices > 1:
         return concat(features, K=devices)
     return jnp.concatenate(features)
-
 
 
 def block_atomic_descriptor(config, variables, runtime, target_kinds, delta, radius):
@@ -436,7 +446,9 @@ def block_atomic_descriptor(config, variables, runtime, target_kinds, delta, rad
     pred = jnp.where(out_valid_mask[:, None], per_slot[out_gather_idx], 0.0)
     if config["type"] == "atomic_t2":
         inv_sqrt2 = 2 ** -0.5
-        scale_9 = jnp.array([1, inv_sqrt2, inv_sqrt2, inv_sqrt2, 1, inv_sqrt2, inv_sqrt2, inv_sqrt2, 1], dtype=pred.dtype)
+        scale_9 = jnp.array(
+            [1, inv_sqrt2, inv_sqrt2, inv_sqrt2, 1, inv_sqrt2, inv_sqrt2, inv_sqrt2, 1], dtype=pred.dtype,
+        )
         pred = pred[:, [0, 4, 3, 4, 1, 5, 3, 5, 2]] * scale_9
     return pred, t_yw
 
@@ -494,10 +506,14 @@ def block_energy(config, variables, coord, box, static, neighbors):
         neighbors, _ = neighbor_data(neighbors)
         if neighbors is not None:
             tile = 8 if config["use_mp"] else 1
-            external, target_kinds = block_neighbor_list(neighbors, runtime, counts, lattice.get("lattice_max", 1), tile)
+            external, target_kinds = block_neighbor_list(
+                neighbors, runtime, counts, lattice.get("lattice_max", 1), tile,
+            )
         elif static.get("use_neighborlist"):
             width = max(static["max_nbrs"])
-    delta, radius, targets = block_relative_coord(coord, box, runtime, lattice, width, external, config["rcut"], tile_counts)
+    delta, radius, targets = block_relative_coord(
+        coord, box, runtime, lattice, width, external, config["rcut"], tile_counts,
+    )
     if static.get("compact_images"):
         counts = np.asarray(tile_counts)
         width = radius.shape[-1] // lattice["lattice_max"]
@@ -535,7 +551,8 @@ def block_descriptor(config, variables, runtime, target_kinds, delta, radius, ta
         selected = np.asarray([trained.index(t) for t in config["nsel"]], dtype=np.int32)
         rows = np.flatnonzero(np.isin(center_types, selected))
         if not rows.size:
-            return jnp.zeros((0, 3), delta.dtype), jnp.zeros((0, 3, config["embedMP_widths"][-1]), delta.dtype)
+            shape = {"atomic": (0, 3), "atomic_scalar": (0,), "atomic_t2": (0, 9)}
+            return jnp.zeros(shape[config["type"]], delta.dtype), jnp.zeros((0, 3, config["embedMP_widths"][-1]), delta.dtype)
         selection_index = np.zeros(types, dtype=int)
         selection_index[selected] = np.arange(len(selected))
         center_keys = selection_index[center_types[rows]]
@@ -614,21 +631,36 @@ def block_descriptor(config, variables, runtime, target_kinds, delta, radius, ta
         slots = np.flatnonzero(mask[rows])
         ordered = slots[np.argsort(indices[rows].ravel()[slots])]
         tensor = tensor.reshape(indices[rows].size, *tensor.shape[-2:])
-        features = invariant_features(tensor[:, 0] + weights["Tbias"], tensor[:, 1:4], tensor[:, 4:],
-                                      config["axis"], config["use_2nd"])
-        fitting = fitting_net(tuple(config["fit_widths"]), use_final=False, parent=None)
+        features = invariant_features(
+            tensor[:, 0] + weights["Tbias"], tensor[:, 1:4], tensor[:, 4:], config["axis"], config["use_2nd"],
+        )
+        fitting = fitting_net(tuple(config["fit_widths"]), use_final=config["type"] == "atomic_scalar", parent=None)
         params = jax.tree.map(lambda value: value[center_keys], weights["fitting_net_blocks"])
         fit = jax.vmap(fitting.apply)({"params": params}, features.reshape(*indices[rows].shape, -1))
         raw_types = np.asarray(trained)[center_types[rows]]
         norm = np.broadcast_to(config["out_norm"], (config["ntypes"],))[raw_types]
+        scale = jnp.repeat(jnp.asarray(norm, dtype=tensor.dtype), indices.shape[1])
+        if config["type"] == "atomic_scalar":
+            bias = jnp.repeat(jnp.asarray(config["Ebias"])[raw_types], indices.shape[1])
+            prediction = fit.reshape(-1) * scale + bias
+            return prediction[ordered], tensor[ordered]
+
         vectors = tensor[:, 1:4]
-        prediction = (fit.reshape(len(tensor), 1, -1) * vectors).sum(-1)
-        prediction *= jnp.repeat(jnp.asarray(norm, dtype=tensor.dtype), indices.shape[1])[:, None]
+        if config["type"] == "atomic_t2":
+            diagonal = jnp.array([1, 1, 1, 0, 0, 0], dtype=tensor.dtype)[:, None]
+            scalar = tensor[:, 0] + weights["Tbias"]
+            vectors = tensor[:, 4:] + tensor_3to6(vectors, axis=1) + scalar[:, None] * diagonal
+        prediction = (fit.reshape(len(tensor), 1, -1) * vectors).sum(-1) * scale[:, None]
+        if config["type"] == "atomic_t2":
+            s = 2 ** -0.5
+            factors = jnp.array([1, s, s, s, 1, s, s, s, 1], dtype=tensor.dtype)
+            prediction = prediction[:, [0, 4, 3, 4, 1, 5, 3, 5, 2]] * factors
         return prediction[ordered], vectors[ordered]
 
     tensor = tensor.reshape(indices.size, *tensor.shape[-2:])
-    features = invariant_features(tensor[:, 0] + weights["Tbias"], tensor[:, 1:4], tensor[:, 4:],
-                                  config["axis"], config["use_2nd"])
+    features = invariant_features(
+        tensor[:, 0] + weights["Tbias"], tensor[:, 1:4], tensor[:, 4:], config["axis"], config["use_2nd"],
+    )
     fitting = fitting_net(tuple(config["fit_widths"]), parent=None)
     fit_weights = jax.tree.map(lambda value: value[center_types], weights["fitting_net_blocks"])
     output = jax.vmap(fitting.apply)({"params": fit_weights}, features.reshape(*indices.shape, -1))

@@ -414,7 +414,7 @@ class PIMDNPTLangevinState:
 
 def _sinhx_x(x):
     return (1 + x ** 2 / 6 + x ** 4 / 120 + x ** 6 / 5040
-            + x ** 8 / 362_880 + x ** 10 / 39_916_800)
+            + x ** 8 / 362880 + x ** 10 / 39916800)
 
 
 def npt_langevin_pimd(

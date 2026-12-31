@@ -8,7 +8,7 @@ from flax.core import FrozenDict
 from os.path import abspath
 from time import time
 from ase.io import read
-from .utils import packed_pairs, shift, get_relative_coord, get_neighbor_list, get_max_nbrs, neighborlist_is_efficient, sr
+from .utils import packed_pairs, shift, get_relative_coord, get_max_nbrs, neighborlist_is_efficient, sr
 
 
 @partial(jax.jit, static_argnums=(2,3,4,5))
@@ -206,7 +206,8 @@ class DatasetLeaf:
         else:
             max_nbrs = None
         self.lattice_args.update({'use_neighborlist': use_neighborlist,
-                                  'max_nbrs': max_nbrs})
+                                  'max_nbrs': max_nbrs,
+                                  'verified_capacity': bool(use_neighborlist)})
 
     def fit_energy(self, energy_mean=None, valid_types=None):
         '''Fit per-type biases to energy means in get_leaves() order.'''

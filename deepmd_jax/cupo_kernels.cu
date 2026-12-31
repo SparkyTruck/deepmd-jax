@@ -1498,7 +1498,7 @@ ffi::Error P3mTscSpreadBwdImpl(
 
 
 // ============================================================================
-// 2b. Fused MP Stage-3 Full MLP + Environment Contraction (E in {32, 64}, L<=3)
+// 2b. Fused MP Stage-3 Full MLP + Environment Contraction (E in {32, 64, 128}, L<=3)
 // ============================================================================
 
 template <bool kUse2nd, int kEDim>
@@ -1534,7 +1534,7 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_fwd_kernel(
   constexpr int kStride = kEDim + 1;
   constexpr int kBatch = 8;
 
-  __shared__ float s_W[2][kEDim][kStride];
+  __shared__ float s_W[2][kEDim <= 64 ? kEDim : 1][kStride];
   __shared__ float s_bias[4][kEDim];
   __shared__ float s_dt[3][kEDim];
   __shared__ float s_buf[kGroups][kBatch][kStride];
@@ -1545,6 +1545,7 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_fwd_kernel(
   __shared__ float s_uy[kGroups][kEDim];
   __shared__ float s_uz[kGroups][kEDim];
   __shared__ int32_t s_cnt[kGroups];
+  __shared__ int warp_counts[kGroups][kEDim / 32];
 
   const int tid = threadIdx.x;
   const int g = tid / kEDim;
@@ -1552,7 +1553,8 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_fwd_kernel(
   const int row = blockIdx.x * kGroups + g;
   const bool row_valid = (row < b_rows);
 
-  const int smem_hidden = (num_hidden < 2) ? num_hidden : 2;
+  // Stream wide weights through the read-only cache to stay below 48 KiB.
+  const int smem_hidden = kEDim > 64 ? 0 : ((num_hidden < 2) ? num_hidden : 2);
   for (int idx = tid; idx < smem_hidden * kEDim * kEDim; idx += 128) {
     int h = idx / (kEDim * kEDim);
     int rem = idx % (kEDim * kEDim);
@@ -1637,11 +1639,12 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_fwd_kernel(
     uint32_t mask_w = __ballot_sync(0xFFFFFFFFu, active);
     int prefix_w = __popc(mask_w & ((1u << lane) - 1u));
     int total_w = __popc(mask_w);
-    if constexpr (kEDim == 64) {
-      if (warp_in_group == 0 && lane == 0) s_cnt[g] = total_w;
+    if constexpr (kEDim >= 64) {
+      if (lane == 0) warp_counts[g][warp_in_group] = total_w;
       __syncthreads();
-      int base_w = (warp_in_group == 1) ? s_cnt[g] : 0;
-      if (warp_in_group == 1 && lane == 0) s_cnt[g] = base_w + total_w;
+      int base_w = 0;
+      for (int w = 0; w < warp_in_group; ++w) base_w += warp_counts[g][w];
+      if (e == kEDim - 32) s_cnt[g] = base_w + total_w;
       if (active) {
         int dst = base_w + prefix_w;
         s_j[g][dst] = j;
@@ -1720,7 +1723,7 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_fwd_kernel(
         for (int p = 0; p < kBatch; ++p) z1[p] = b1_e;
         #pragma unroll 8
         for (int k = 0; k < kEDim; ++k) {
-          float w = s_W[0][k][e];
+          float w = kEDim <= 64 ? s_W[0][k][e] : __ldg(&kernels_zb[(0 * kEDim + k) * kEDim + e]);
           #pragma unroll
           for (int p = 0; p < kBatch; ++p) {
             z1[p] = __fmaf_rn(s_buf[g][p][k], w, z1[p]);
@@ -1745,7 +1748,7 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_fwd_kernel(
         for (int p = 0; p < kBatch; ++p) z2[p] = b2_e;
         #pragma unroll 8
         for (int k = 0; k < kEDim; ++k) {
-          float w = s_W[1][k][e];
+          float w = kEDim <= 64 ? s_W[1][k][e] : __ldg(&kernels_zb[(1 * kEDim + k) * kEDim + e]);
           #pragma unroll
           for (int p = 0; p < kBatch; ++p) {
             z2[p] = __fmaf_rn(s_buf[g][p][k], w, z2[p]);
@@ -1846,7 +1849,7 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
     int32_t m_cap,
     int32_t ngrids,
     int32_t num_hidden,
-    int32_t w2_t_slice,
+    int32_t t_slice_base,
     float sr_mean,
     float inv_sr_std,
     float srmin,
@@ -1862,12 +1865,11 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
   constexpr int kBatch = 8;
   constexpr int kSlotChunk = kEDim;
 
-  __shared__ float s_W[2][kEDim][kStride];
+  __shared__ float s_W[2][kEDim <= 64 ? kEDim : 1][kStride];
   __shared__ float s_bias[4][kEDim];
   __shared__ float s_dt[3][kEDim];
   __shared__ float s_buf[kGroups][kBatch][kStride];
-  __shared__ float s_red0[kGroups][kBatch][kXDim + 1];
-  __shared__ float s_red1[kGroups][kBatch][kXDim + 1];
+  __shared__ float reductions[kGroups][kEDim / 32][kBatch][kXDim + 1];
 
   __shared__ int32_t s_j[kGroups][kSlotChunk];
   __shared__ float s_u[kGroups][kSlotChunk];
@@ -1881,6 +1883,7 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
   __shared__ float s_imgy[kGroups][kSlotChunk];
   __shared__ float s_imgz[kGroups][kSlotChunk];
   __shared__ int32_t s_cnt[kGroups];
+  __shared__ int warp_counts[kGroups][kEDim / 32];
 
   const int tid = threadIdx.x;
   const int g = tid / kEDim;
@@ -1890,7 +1893,8 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
   const int row = blockIdx.x * kGroups + g;
   const bool row_valid = (row < b_rows);
 
-  const int smem_hidden = (num_hidden < 2) ? num_hidden : 2;
+  // Stream wide weights through the read-only cache to stay below 48 KiB.
+  const int smem_hidden = kEDim > 64 ? 0 : ((num_hidden < 2) ? num_hidden : 2);
   for (int idx = tid; idx < smem_hidden * kEDim * kEDim; idx += 128) {
     int h = idx / (kEDim * kEDim);
     int rem = idx % (kEDim * kEDim);
@@ -1983,11 +1987,12 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
     uint32_t mask_w = __ballot_sync(0xFFFFFFFFu, active);
     int prefix_w = __popc(mask_w & ((1u << lane) - 1u));
     int total_w = __popc(mask_w);
-    if constexpr (kEDim == 64) {
-      if (warp_in_group == 0 && lane == 0) s_cnt[g] = total_w;
+    if constexpr (kEDim >= 64) {
+      if (lane == 0) warp_counts[g][warp_in_group] = total_w;
       __syncthreads();
-      int base_w = (warp_in_group == 1) ? s_cnt[g] : 0;
-      if (warp_in_group == 1 && lane == 0) s_cnt[g] = base_w + total_w;
+      int base_w = 0;
+      for (int w = 0; w < warp_in_group; ++w) base_w += warp_counts[g][w];
+      if (e == kEDim - 32) s_cnt[g] = base_w + total_w;
       if (active) {
         int dst = base_w + prefix_w;
         s_j[g][dst] = j;
@@ -2081,7 +2086,7 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
         for (int p = 0; p < kBatch; ++p) z1[p] = b1_e;
         #pragma unroll 8
         for (int k = 0; k < kEDim; ++k) {
-          float w = s_W[0][k][e];
+          float w = kEDim <= 64 ? s_W[0][k][e] : __ldg(&kernels_zb[(0 * kEDim + k) * kEDim + e]);
           #pragma unroll
           for (int p = 0; p < kBatch; ++p) {
             z1[p] = __fmaf_rn(s_buf[g][p][k], w, z1[p]);
@@ -2107,7 +2112,7 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
         for (int p = 0; p < kBatch; ++p) z2[p] = b2_e;
         #pragma unroll 8
         for (int k = 0; k < kEDim; ++k) {
-          float w = s_W[1][k][e];
+          float w = kEDim <= 64 ? s_W[1][k][e] : __ldg(&kernels_zb[(1 * kEDim + k) * kEDim + e]);
           #pragma unroll
           for (int p = 0; p < kBatch; ++p) {
             z2[p] = __fmaf_rn(s_buf[g][p][k], w, z2[p]);
@@ -2184,8 +2189,8 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
         }
         __syncthreads();
 
-        if (w2_t_slice >= 0) {
-          const float* w2_t_col = kernels_zb + w2_t_slice * kEDim * kEDim + e;
+        if (t_slice_base >= 0) {
+          const float* w2_t_col = kernels_zb + (t_slice_base + 2) * kEDim * kEDim + e;
           #pragma unroll 8
           for (int k = 0; k < kEDim; ++k) {
             float wt = __ldg(&w2_t_col[k * kEDim]);
@@ -2217,9 +2222,16 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
         }
         __syncthreads();
 
+        const float* w1_t_col = (t_slice_base >= 0)
+            ? (kernels_zb + (t_slice_base + 1) * kEDim * kEDim + e)
+            : nullptr;
         #pragma unroll 8
         for (int k = 0; k < kEDim; ++k) {
-          float wt = s_W[1][e][k];
+          float wt = kEDim <= 64
+              ? s_W[1][e][k]
+              : (w1_t_col != nullptr
+                     ? __ldg(&w1_t_col[k * kEDim])
+                     : __ldg(&kernels_zb[(1 * kEDim + e) * kEDim + k]));
           #pragma unroll
           for (int p = 0; p < kBatch; ++p) {
             ga[p] = __fmaf_rn(s_buf[g][p][k], wt, ga[p]);
@@ -2237,9 +2249,16 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
         }
         __syncthreads();
 
+        const float* w0_t_col = (t_slice_base >= 0)
+            ? (kernels_zb + (t_slice_base + 0) * kEDim * kEDim + e)
+            : nullptr;
         #pragma unroll 8
         for (int k = 0; k < kEDim; ++k) {
-          float wt = s_W[0][e][k];
+          float wt = kEDim <= 64
+              ? s_W[0][e][k]
+              : (w0_t_col != nullptr
+                     ? __ldg(&w0_t_col[k * kEDim])
+                     : __ldg(&kernels_zb[(0 * kEDim + e) * kEDim + k]));
           #pragma unroll
           for (int p = 0; p < kBatch; ++p) {
             ga[p] = __fmaf_rn(s_buf[g][p][k], wt, ga[p]);
@@ -2304,17 +2323,10 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
             t_denv[x] += __shfl_down_sync(0xFFFFFFFFu, t_denv[x], offset);
           }
         }
-        if (warp_in_group == 0 && lane == 0) {
-          s_red0[g][p][0] = t_dx0;
+        if (lane == 0) {
+          reductions[g][warp_in_group][p][0] = t_dx0;
           #pragma unroll
-          for (int x = 0; x < kXDim; ++x) s_red0[g][p][1 + x] = t_denv[x];
-        }
-        if constexpr (kEDim == 64) {
-          if (warp_in_group == 1 && lane == 0) {
-            s_red1[g][p][0] = t_dx0;
-            #pragma unroll
-            for (int x = 0; x < kXDim; ++x) s_red1[g][p][1 + x] = t_denv[x];
-          }
+          for (int x = 0; x < kXDim; ++x) reductions[g][warp_in_group][p][1 + x] = t_denv[x];
         }
       }
 
@@ -2324,14 +2336,14 @@ __global__ void __launch_bounds__(128, 2) mp_stage3_bwd_kernel(
       if (e < kBatch) {
         int idx = p_base + e;
         if (idx < my_cnt) {
-          float d_x0 = s_red0[g][e][0];
+          float d_x0 = reductions[g][0][e][0];
           float d_env[kXDim];
           #pragma unroll
-          for (int x = 0; x < kXDim; ++x) d_env[x] = s_red0[g][e][1 + x];
-          if constexpr (kEDim == 64) {
-            d_x0 += s_red1[g][e][0];
+          for (int x = 0; x < kXDim; ++x) d_env[x] = reductions[g][0][e][1 + x];
+          for (int w = 1; w < kEDim / 32; ++w) {
+            d_x0 += reductions[g][w][e][0];
             #pragma unroll
-            for (int x = 0; x < kXDim; ++x) d_env[x] += s_red1[g][e][1 + x];
+            for (int x = 0; x < kXDim; ++x) d_env[x] += reductions[g][w][e][1 + x];
           }
 
           float sp = s_s[g][idx];
@@ -2479,7 +2491,28 @@ ffi::Error MpStage3FwdImpl(
     return ffi::Error::InvalidArgument("mp_stage3_fwd supports num_hidden in {0, 1, 2, 3}.");
   }
 
-  if (e_dim == 64) {
+  if (e_dim == 128) {
+    int blocks = b_rows;
+    if (x_dim == 10) {
+      mp_stage3_fwd_kernel<true, 128><<<blocks, 128, 0, stream>>>(
+          coord.typed_data(), box_33.typed_data(), spatial_perm.typed_data(),
+          atom_rows.typed_data(), nbrs_b.typed_data(),
+          sv_center_zb.typed_data(), sv_target_z.typed_data(), poly_zb.typed_data(),
+          kernels_zb.typed_data(), biases_zb.typed_data(), dts_zb.typed_data(),
+          acc_out->typed_data(), n_atoms, b_rows, m_cap, ngrids, num_hidden,
+          sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+    } else if (x_dim == 4) {
+      mp_stage3_fwd_kernel<false, 128><<<blocks, 128, 0, stream>>>(
+          coord.typed_data(), box_33.typed_data(), spatial_perm.typed_data(),
+          atom_rows.typed_data(), nbrs_b.typed_data(),
+          sv_center_zb.typed_data(), sv_target_z.typed_data(), poly_zb.typed_data(),
+          kernels_zb.typed_data(), biases_zb.typed_data(), dts_zb.typed_data(),
+          acc_out->typed_data(), n_atoms, b_rows, m_cap, ngrids, num_hidden,
+          sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+    } else {
+      return ffi::Error::InvalidArgument("x_dim must be 4 or 10.");
+    }
+  } else if (e_dim == 64) {
     int blocks = (b_rows + 1) / 2;
     if (x_dim == 10) {
       mp_stage3_fwd_kernel<true, 64><<<blocks, 128, 0, stream>>>(
@@ -2522,7 +2555,7 @@ ffi::Error MpStage3FwdImpl(
       return ffi::Error::InvalidArgument("x_dim must be 4 or 10.");
     }
   } else {
-    return ffi::Error::InvalidArgument("mp_stage3_fwd supports e_dim in {32, 64}.");
+    return ffi::Error::InvalidArgument("mp_stage3_fwd supports e_dim in {32, 64, 128}.");
   }
 
   cudaError_t err = cudaGetLastError();
@@ -2605,9 +2638,34 @@ ffi::Error MpStage3BwdImpl(
 
   int32_t h_alloc = (num_hidden > 0) ? num_hidden : 1;
   int32_t k_slices = static_cast<int32_t>(kernels_zb.dimensions()[0]);
-  int32_t w2_t_slice = (num_hidden >= 3 && k_slices >= 2 * h_alloc) ? (h_alloc + 2) : -1;
+  int32_t t_slice_base = (k_slices >= 2 * h_alloc) ? h_alloc : -1;
 
-  if (e_dim == 64) {
+  if (e_dim == 128) {
+    int blocks = b_rows;
+    if (x_dim == 10) {
+      mp_stage3_bwd_kernel<true, 128><<<blocks, 128, 0, stream>>>(
+          coord.typed_data(), box_33.typed_data(), spatial_perm.typed_data(),
+          atom_rows.typed_data(), nbrs_b.typed_data(),
+          sv_center_zb.typed_data(), sv_target_z.typed_data(), poly_zb.typed_data(),
+          kernels_zb.typed_data(), biases_zb.typed_data(), dts_zb.typed_data(),
+          grad_acc_out.typed_data(),
+          grad_sv_center_zb->typed_data(), grad_sv_target_z->typed_data(),
+          gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, num_hidden, t_slice_base,
+          sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+    } else if (x_dim == 4) {
+      mp_stage3_bwd_kernel<false, 128><<<blocks, 128, 0, stream>>>(
+          coord.typed_data(), box_33.typed_data(), spatial_perm.typed_data(),
+          atom_rows.typed_data(), nbrs_b.typed_data(),
+          sv_center_zb.typed_data(), sv_target_z.typed_data(), poly_zb.typed_data(),
+          kernels_zb.typed_data(), biases_zb.typed_data(), dts_zb.typed_data(),
+          grad_acc_out.typed_data(),
+          grad_sv_center_zb->typed_data(), grad_sv_target_z->typed_data(),
+          gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, num_hidden, t_slice_base,
+          sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
+    } else {
+      return ffi::Error::InvalidArgument("x_dim must be 4 or 10.");
+    }
+  } else if (e_dim == 64) {
     int blocks = (b_rows + 1) / 2;
     if (x_dim == 10) {
       mp_stage3_bwd_kernel<true, 64><<<blocks, 128, 0, stream>>>(
@@ -2617,7 +2675,7 @@ ffi::Error MpStage3BwdImpl(
           kernels_zb.typed_data(), biases_zb.typed_data(), dts_zb.typed_data(),
           grad_acc_out.typed_data(),
           grad_sv_center_zb->typed_data(), grad_sv_target_z->typed_data(),
-          gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, num_hidden, w2_t_slice,
+          gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, num_hidden, t_slice_base,
           sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
     } else if (x_dim == 4) {
       mp_stage3_bwd_kernel<false, 64><<<blocks, 128, 0, stream>>>(
@@ -2627,7 +2685,7 @@ ffi::Error MpStage3BwdImpl(
           kernels_zb.typed_data(), biases_zb.typed_data(), dts_zb.typed_data(),
           grad_acc_out.typed_data(),
           grad_sv_center_zb->typed_data(), grad_sv_target_z->typed_data(),
-          gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, num_hidden, w2_t_slice,
+          gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, num_hidden, t_slice_base,
           sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
     } else {
       return ffi::Error::InvalidArgument("x_dim must be 4 or 10.");
@@ -2642,7 +2700,7 @@ ffi::Error MpStage3BwdImpl(
           kernels_zb.typed_data(), biases_zb.typed_data(), dts_zb.typed_data(),
           grad_acc_out.typed_data(),
           grad_sv_center_zb->typed_data(), grad_sv_target_z->typed_data(),
-          gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, num_hidden, w2_t_slice,
+          gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, num_hidden, t_slice_base,
           sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
     } else if (x_dim == 4) {
       mp_stage3_bwd_kernel<false, 32><<<blocks, 128, 0, stream>>>(
@@ -2652,13 +2710,13 @@ ffi::Error MpStage3BwdImpl(
           kernels_zb.typed_data(), biases_zb.typed_data(), dts_zb.typed_data(),
           grad_acc_out.typed_data(),
           grad_sv_center_zb->typed_data(), grad_sv_target_z->typed_data(),
-          gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, num_hidden, w2_t_slice,
+          gc_u64, gb_u64, n_atoms, b_rows, m_cap, ngrids, num_hidden, t_slice_base,
           sr_mean, inv_sr_std, srmin, srmax, delta_hi, delta_lo, scale_zb, rcut, is_ortho);
     } else {
       return ffi::Error::InvalidArgument("x_dim must be 4 or 10.");
     }
   } else {
-    return ffi::Error::InvalidArgument("mp_stage3_bwd supports e_dim in {32, 64}.");
+    return ffi::Error::InvalidArgument("mp_stage3_bwd supports e_dim in {32, 64, 128}.");
   }
 
   convert_i64_to_f32_kernel<<<zero_coord_blocks, threads, 0, stream>>>(

@@ -5,13 +5,18 @@ import jax.numpy as jnp
 import time, datetime
 import flax.linen as nn
 from functools import partial
+
 from . import acceleration
 from .utils import pack_type_params, selected_type_blocks, type_blocks, _native_model
-from .utils import get_p3mlr_fn, get_p3mlr_grid_size, load_model, save_model, compress_model, dplr_charges, get_max_nbrs, neighborlist_is_efficient, assert_type_idx_in_valid_types
+from .utils import (
+    get_p3mlr_fn, get_p3mlr_grid_size, load_model, save_model, compress_model,
+    dplr_charges, get_max_nbrs, neighborlist_is_efficient, assert_type_idx_in_valid_types,
+)
 from .data import Dataset, compute_lattice_candidate, get_atomic_stats
 from .dpmodel import DPModel
 from typing import Union, List
 from .utils import validate_species, shift
+
 
 def train(
     *,
@@ -23,8 +28,8 @@ def train(
     step: int = 1000000,
     mp: bool = False,
     atomic_sel: List[int] = None,
-    embed_widths: List[int] = [32,32,64],
-    embed_mp_widths: List[int] = [64,64,64],
+    embed_widths: List[int] = [32, 32, 64],
+    embed_mp_widths: List[int] = [64, 64, 64],
     fit_widths: List[int] = None,
     axis_neurons: int=12,
     lr: float = None,
@@ -152,7 +157,6 @@ def train(
     use_virial = model_type == 'energy' and (s_pref_v != 0 or l_pref_v != 0)
 
     if init_model_path is None:
-        # width check
         if fit_widths is None:
             if model_type not in ('atomic', 'atomic_t2'):
                 fit_widths = [128, 128, 128]
@@ -191,9 +195,9 @@ def train(
     else:
         raise ValueError('model_type should be "energy", "atomic", "atomic_t2", "atomic_scalar", or "dplr".')
     data_params = {'atomic_sel':atomic_sel, 'atomic_scalar':model_type == 'atomic_scalar'}
-    train_data = Dataset(train_data_path,
-                           labels,
-                           data_params, chemical_types=params.get('chemical_types'))
+    train_data = Dataset(
+        train_data_path, labels, data_params, chemical_types=params.get('chemical_types'),
+    )
     ntypes = params.get('ntypes', train_data.ntypes)
     def prepare_data(data):
         if init_model_path is not None:
@@ -210,7 +214,6 @@ def train(
     if hybrid:
         if model_type != 'energy':
             raise ValueError('For hybrid models model_type has to be energy')
-        # Define file names a.k.a. "labels"
         labels_obs = [l for l in labels if l not in ('force', 'virial')] + ['observable']
         # Validate and normalize obs_train_data_path
         if obs_train_data_path is None:
@@ -220,7 +223,6 @@ def train(
         elif isinstance(obs_train_data_path, list):
             if len(obs_train_data_path) == 0:
                 raise ValueError('obs_train_data_path list cannot be empty.')
-            # Validate all elements are strings
             for i, path in enumerate(obs_train_data_path):
                 if not isinstance(path, str):
                     raise ValueError(f'obs_train_data_path[{i}] must be a string, got {type(path).__name__}')
@@ -236,7 +238,6 @@ def train(
                 raise ValueError('obs_temperature list cannot be empty.')
         else:
             raise ValueError(f'obs_temperature must be a number or list of numbers, got {type(obs_temperature).__name__}')
-        # Validate temperature values
         for i, temp in enumerate(obs_temperature):
             if not isinstance(temp, (int, float)):
                 raise ValueError(f'obs_temperature[{i}] must be a number, got {type(temp).__name__}')
@@ -270,7 +271,6 @@ def train(
             obs_target = parsed_obs_target
         else:
             raise ValueError(f'obs_target must be a number, file path, or list, got {type(obs_target).__name__}')
-        # Check consistency of lengths
         n_temps = len(obs_temperature)
         n_targets = len(obs_target)
         n_paths = len(obs_train_data_path)
@@ -281,24 +281,22 @@ def train(
         # Load observable data
         train_data_obs = []
         for i in range(n_paths):
-            single_data_obs = Dataset(obs_train_data_path[i],
-                                        labels_obs,
-                                        data_params,
-                                        chemical_types=chemical_types)
+            single_data_obs = Dataset(
+                obs_train_data_path[i], labels_obs, data_params, chemical_types=chemical_types,
+            )
             prepare_data(single_data_obs)
             train_data_obs.append(single_data_obs)
 
     use_val_data = val_data_path is not None
     if use_val_data:
-        val_data = Dataset(val_data_path,
-                             labels,
-                             data_params,
-                             chemical_types=chemical_types)
+        val_data = Dataset(
+            val_data_path, labels, data_params, chemical_types=chemical_types,
+        )
         prepare_data(val_data)
     else:
         val_data = None
 
-    # for dplr, convert dataset to short-range
+    # Subtract the long-range labels before fitting the residual potential.
     if model_type == 'dplr':
 
         if init_model_path is not None:
@@ -321,22 +319,16 @@ def train(
         tic_sr = time.time()
         batch_cache = {}
         for subset in subsets:
-            process_long_range_subset(subset,
-                                    dplr_q_atoms,
-                                    dplr_q_wc,
-                                    dplr_beta,
-                                    dplr_resolution,
-                                    wc_model,
-                                    wc_variables,
-                                    batch_cache=batch_cache,
-                                    use_neighbor_list_when_possible=use_neighbor_list_when_possible)
+            process_long_range_subset(
+                subset, dplr_q_atoms, dplr_q_wc, dplr_beta, dplr_resolution, wc_model, wc_variables,
+                batch_cache=batch_cache, use_neighbor_list_when_possible=use_neighbor_list_when_possible,
+            )
         batch_cache.clear()
         print(' Done. Time: %d s' % (time.time() - tic_sr))
 
     if init_model_path is None:
         atomic_stats = get_atomic_stats(train_data, atomic_sel) if 'atomic' in model_type else None
 
-        # construct model
         params = {
             'type': model_type,
             'atomic_data_prefix': atomic_data_prefix if 'atomic' in model_type else None,
@@ -363,10 +355,19 @@ def train(
                 'dplr_resolution': dplr_resolution,
             })
 
+    train_leaves = train_data.get_leaves()
     max_leaf_counts = np.max(
-        [np.bincount(leaf.type_idx, minlength=params["ntypes"]) for leaf in train_data.get_leaves()],
+        [np.bincount(leaf.type_idx, minlength=params["ntypes"]) for leaf in train_leaves],
         axis=0,
     )
+    n_compositions = len({
+        (
+            tuple(leaf.type_idx),
+            bool(leaf.lattice_args["use_neighborlist"]),
+            int(leaf.lattice_args["lattice_max"]),
+        )
+        for leaf in train_leaves
+    })
     layout = acceleration.training_layout(
         training_layout, model_type, mp=mp, hybrid=hybrid,
         single_device=jax.device_count() == 1, device=jax.devices()[0],
@@ -374,9 +375,9 @@ def train(
         steps=step,
         type_counts=max_leaf_counts,
         nsel=params.get("nsel"),
+        n_compositions=n_compositions,
     )
-    # Exported energy checkpoints have separate type-pair weights. Only
-    # native and blocked layouts know how to restart from that structure.
+    # Restart requires a layout that accepts separate type-pair weights.
     if init_model_path is not None and layout == "vectorized" and not params["atomic"] and not mp:
         if training_layout != "auto":
             raise ValueError("Use native or blocked when restarting a non-MP energy checkpoint")
@@ -387,7 +388,6 @@ def train(
         params["batch_types"] = layout != "native"
         model = DPModel(params)
 
-        # initialize model variables
         batch, type_idx, lattice_args = train_data.get_batch(1)
         static_args = _get_static_args(type_idx, lattice_args)
         if seed is None:
@@ -401,9 +401,11 @@ def train(
             native = DPModel(dict(params, batch_types=False))
             dummy = jnp.zeros((count, 3), dtype=positions.dtype)
             arguments = nn.FrozenDict(type_idx=tuple(range(count)))
-            # Use lazy_init for both mp and non-mp to avoid XLA-compiling an unbatched ntypes^2 init graph.
-            initial = native.lazy_init(key, jax.ShapeDtypeStruct(dummy.shape, dummy.dtype),
-                                       jax.ShapeDtypeStruct((3, 3), dummy.dtype), arguments)
+            # Avoid compiling a separate initialization graph for every type pair.
+            initial = native.lazy_init(
+                key, jax.ShapeDtypeStruct(dummy.shape, dummy.dtype), jax.ShapeDtypeStruct((3, 3), dummy.dtype),
+                arguments,
+            )
             variables = {'params': pack_type_params(initial['params'], count, mp, atomic=params['atomic'], nsel=params.get('nsel'))}
         elif mp:
             # Avoid compiling a separate random-initialization graph for every pair.
@@ -437,8 +439,9 @@ def train(
                         transition_begin = 0,
                         staircase = True,
                     )
-    optimizer = optax.adam(learning_rate = lr_scheduler,
-                           b2 = beta2)
+    optimizer = optax.adam(
+        learning_rate = lr_scheduler, b2 = beta2,
+    )
     if fitting_only:
         def fitting_label(path, value):
             return 'fit' if path[1].key.startswith(('fitting_net_', 'stacked_fitting_net_')) else 'freeze'
@@ -447,7 +450,6 @@ def train(
         optimizer = optax.multi_transform({'fit': optimizer, 'freeze': optax.set_to_zero()}, labels)
     opt_state = optimizer.init(variables)
 
-    # define training step
     loss_fn, loss_and_grad_fn = model.get_loss_fn(order=loss)
     print(f'# Using {loss} loss function.')
     if hybrid:
@@ -474,8 +476,8 @@ def train(
     def train_step(batch, variables, opt_state, state, static_args):
         r = lr_scheduler(state['iteration']) / lr
         if 'atomic' not in model_type:
-            pref = {q: s*r + l*(1-r) for q,s,l in zip(quantities,
-                    (s_pref_e,s_pref_f,s_pref_v), (l_pref_e,l_pref_f,l_pref_v))}
+            pref = {q: s*r + l*(1-r) for q, s, l in zip(quantities,
+                    (s_pref_e, s_pref_f, s_pref_v), (l_pref_e, l_pref_f, l_pref_v))}
             (loss_total, losses), grads = loss_and_grad_fn(variables, batch, pref, static_args)
             for key, value in zip(['loss_avg'] + ['l%s_avg'%q for q in quantities],
                                   [loss_total, *losses]):
@@ -489,16 +491,17 @@ def train(
         return variables, opt_state, state
     
     @partial(jax.jit, static_argnames=('static_args', 'obs_position'))
-    def train_step_obs(batch, variables, opt_state, state_obs, static_args, obs_position=0):
-        r = lr_scheduler(state['iteration']) / lr
-        pref = {'obs': obs_s_pref*r + obs_l_pref*(1-r)}
-        (loss_obs, (loss_obs_raw, obs_avg, obs_batch, logweights)), grads = loss_and_grad_obs(variables,
-                                                                                            batch,
-                                                                                            pref,
-                                                                                            static_args,
-                                                                                            obs_temperature[obs_position],
-                                                                                            obs_target[obs_position])
-        state_obs[obs_position]['lobs_avg'] = state_obs[obs_position]['lobs_avg'] * (1-1/print_loss_smoothing) + jnp.sqrt(loss_obs_raw) * 1/print_loss_smoothing
+    def train_step_obs(batch, variables, opt_state, state_obs, static_args, iteration, obs_position=0):
+        # JIT needs the current step as an argument to update the loss weight.
+        fraction = lr_scheduler(iteration) / lr
+        pref = {'obs': obs_s_pref * fraction + obs_l_pref * (1 - fraction)}
+        (_, (loss_obs_raw, obs_avg, obs_batch, logweights)), grads = loss_and_grad_obs(
+            variables, batch, pref, static_args, obs_temperature[obs_position], obs_target[obs_position],
+        )
+        state_obs[obs_position]['lobs_avg'] = (
+            state_obs[obs_position]['lobs_avg'] * (1 - 1 / print_loss_smoothing)
+            + jnp.sqrt(loss_obs_raw) * 1 / print_loss_smoothing
+        )
         state_obs[obs_position]['obs_term_avg'] = obs_avg
         state_obs[obs_position]['obs_mean'] = np.mean(obs_batch, axis=0)
         state_obs[obs_position]['logweights'] = logweights
@@ -508,7 +511,6 @@ def train(
         variables = optax.apply_updates(variables, updates)
         return variables, opt_state, state_obs
     
-    # define validation step
     @partial(jax.jit, static_argnames=('static_args',))
     def val_step(batch, variables, static_args):
         if 'atomic' not in model_type:
@@ -541,7 +543,6 @@ def train(
                 ret.append(val_data.get_batch(batch_size))
         return ret
         
-    # define print step
     def print_step():
         beta_smoothing = print_loss_smoothing * (1 - (1-1/print_loss_smoothing)**(iteration+1))
         line = f'Iter {iteration:7d}'
@@ -560,13 +561,13 @@ def train(
                     line += f' OBS_{obs_position}_{obs_item} {float(state_obs[obs_position]["obs_mean"][obs_item]):7.5f}'
         if use_val_data:
             if 'atomic' not in model_type:
-                for q,value in zip(quantities, np.array(loss_val).mean(0)):
+                for q, value in zip(quantities, np.array(loss_val).mean(0)):
                     line += f' L{q.upper()}val {value if loss == "l1-mixed" else value ** 0.5:7.5f}'
             else:
                 Lval = np.array(loss_val).mean()
                 line += f' Lval {Lval if loss == "l1-mixed" else Lval ** 0.5:7.5f}'
         line += f' Time {time.time() - tic:.2f}s'
-        print(line)
+        print(line, flush=True)
 
     plans = {}
     if 'embeddings' in variables['params']:
@@ -575,7 +576,7 @@ def train(
     # training loop
     tic = time.time()
     for iteration in range(int(step+1)):
-        report = iteration % print_every == 0
+        report = bool(print_every) and iteration % print_every == 0
         if use_val_data and report:
             val_batch = get_batch_val()
             loss_val = []
@@ -588,24 +589,17 @@ def train(
         batch, type_idx, lattice_args = get_batch_train()
         static_args = _get_static_args(type_idx, lattice_args)
         batch, static_args = planned_batch(batch, static_args, plans)
-        variables, opt_state, state = train_step(batch,
-                                                 variables,
-                                                 opt_state,
-                                                 state,
-                                                 static_args)
+        variables, opt_state, state = train_step(
+            batch, variables, opt_state, state, static_args,
+        )
 
-        # training step part 2 in hybrid observable training
         if hybrid and iteration % obs_step_every == 0:
-            # observable train step
             for i in range(len(obs_train_data_path)):
                 batch, type_idx, lattice_args = get_batch_train_obs(obs_position=i)
                 static_args = _get_static_args(type_idx, lattice_args)
-                variables, opt_state, state_obs = train_step_obs(batch,
-                                                        variables,
-                                                        opt_state,
-                                                        state_obs,
-                                                        static_args,
-                                                        obs_position=i)
+                variables, opt_state, state_obs = train_step_obs(
+                    batch, variables, opt_state, state_obs, static_args, state['iteration'], obs_position=i,
+                )
 
         if report:
             print_step()
@@ -614,12 +608,45 @@ def train(
     model, variables = _native_model(model, variables)
     # compress, save, and finish
     if compress:
-        model, variables = compress_model(model,
-                                                variables,
-                                                compress_Ngrids,
-                                                compress_r_min)
+        model, variables = compress_model(
+            model, variables, compress_Ngrids, compress_r_min,
+        )
     save_model(save_path, model, variables)
     print(f'# Training finished in {datetime.timedelta(seconds=int(time.time() - TIC))}.')
+
+
+def _inference_variables(model, variables):
+    """Pack ordinary single-device DP checkpoints once, outside the frame map."""
+    config = model.params
+    if (type(model) is not DPModel or jax.device_count() != 1
+            or config.get("atomic_t2_head_version") == "full9"
+            or config.get("hybrid", False)
+            or "embedding_net_0" not in variables["params"]
+            or not np.array_equal(config["valid_types"], np.arange(config["ntypes"]))):
+        return variables
+    atomic = config.get("atomic", False)
+    count = config["ntypes"]
+    mp = config.get("use_mp", False)
+    selected = config.get("nsel") if atomic else None
+    packed = pack_type_params(variables["params"], count, mp, atomic=atomic, nsel=selected)
+    result = {"params": packed}
+    if not config.get("is_compressed"):
+        return result
+
+    tables = variables["compress_var"]
+    pairs = len(selected) * count if atomic else count ** 2
+    sizes = (pairs, count ** 2, count ** 2) if mp else (pairs,)
+    groups = {}
+    start = 0
+    for group, size in enumerate(sizes):
+        entries = [tables[f"embedding_net_{i}"] for i in range(start, start + size)]
+        groups[str(group)] = jax.tree.map(lambda *arrays: jnp.stack(arrays), *entries)
+        start += size
+    if atomic and not mp:
+        result["wannier_tables"] = groups["0"]
+    else:
+        result["message_tables"] = groups
+    return result
 
 
 def test(
@@ -638,6 +665,7 @@ def test(
         print('# Note: Currently only one device will be used for evaluation.')
 
     model, variables = load_model(model_path, replicate=False)
+    variables = _inference_variables(model, variables)
     if model.params['type'] in ('energy', 'dplr'):
         labels = ['coord', 'box', 'force', 'energy']
         atomic_sel = None
@@ -651,21 +679,20 @@ def test(
                         {'atomic_sel': atomic_sel, 'atomic_scalar': model.params['type'] == 'atomic_scalar'},
                         chemical_types=model.params.get('chemical_types'))
     test_data.fill_type(model.params['ntypes'])
-    test_data.compute_lattice_candidate(model.params['rcut'],
-                                        mp=model.params.get('use_mp', False))
+    test_data.compute_lattice_candidate(
+        model.params['rcut'], mp=model.params.get('use_mp', False),
+    )
     if 'dplr' in model.params['type']:
         wc_model = model.params["dplr_wannier_model_and_variables"][0]
         validate_species(wc_model.params, (), model.params.get("chemical_types"), model.params["ntypes"])
         subsets = test_data.get_flattened_data()
         batch_cache = {}
         for subset in subsets:
-            process_long_range_subset(subset,
-                                      model.params['dplr_q_atoms'],
-                                      model.params['dplr_q_wc'],
-                                      model.params['dplr_beta'],
-                                      model.params['dplr_resolution'],
-                                      *model.params['dplr_wannier_model_and_variables'],
-                                      keep_long_range=True, batch_cache=batch_cache)
+            process_long_range_subset(
+                subset, model.params['dplr_q_atoms'], model.params['dplr_q_wc'], model.params['dplr_beta'],
+                model.params['dplr_resolution'], *model.params['dplr_wannier_model_and_variables'],
+                keep_long_range=True, batch_cache=batch_cache,
+            )
         batch_cache.clear()
 
     if model.params['type'] in ('energy', 'dplr'):
@@ -690,7 +717,8 @@ def test(
 
     evaluate_fn = jax.jit(
         jax.vmap(evaluate_fn, in_axes=(None, 0, 0, None)),
-        static_argnames=('static_args',)
+        static_argnames=('static_args',),
+        compiler_options=acceleration.md_compiler_options(one_shot=True),
     )
 
     for leaf in test_data.get_leaves():
@@ -772,7 +800,7 @@ def test(
                 stats[key]['sq'] += (diff**2).sum()
                 stats[key]['abs'] += np.abs(diff).sum()
                 stats[key]['count'] += diff.size
-                per_atom = (diff**2).mean(tuple(range(2,diff.ndim)))**0.5
+                per_atom = (diff**2).mean(tuple(range(2, diff.ndim)))**0.5
                 stats['l1_sum'] += per_atom.sum()
                 stats['l1_count'] += per_atom.size
 
@@ -808,6 +836,7 @@ def test(
     }
     return error_metrics, test_results
 
+
 def evaluate(
     model_path: str,
     coord: np.ndarray,
@@ -834,6 +863,7 @@ class Predictor:
     def __init__(self, model_path: str, type_idx: np.ndarray):
         self.model, self.variables = load_model(model_path, replicate=False)
         config = self.model.params
+        self.variables = _inference_variables(self.model, self.variables)
         types = np.asarray(type_idx)
         if types.ndim != 1 or not types.size or not np.issubdtype(types.dtype, np.integer):
             raise ValueError("Expected one integer type per atom.")
@@ -856,7 +886,10 @@ class Predictor:
                 return self.model.apply(variables, coord, box, static)[0]
         else:
             raise ValueError("Unsupported model type for evaluate().")
-        self.predict = jax.jit(jax.vmap(predict, (None, 0, 0, None)), static_argnums=3)
+        self.predict = jax.jit(
+            jax.vmap(predict, (None, 0, 0, None)), static_argnums=3,
+            compiler_options=acceleration.md_compiler_options(one_shot=True),
+        )
 
     def evaluate(self, coord: np.ndarray, box: np.ndarray, batch_size: int = 1) -> dict:
         """Predict in input order from Cartesian angstrom coordinates and row-vector cells."""
@@ -881,7 +914,7 @@ class Predictor:
             capacity = get_max_nbrs(coord, box, self.types, counts, config["rcut"], lattice["ortho"])
             limits = tuple(map(int, capacity))
             if neighborlist_is_efficient(limits, len(self.types), config.get("use_mp", False)):
-                lattice.update(use_neighborlist=True, max_nbrs=limits)
+                lattice.update(use_neighborlist=True, max_nbrs=limits, verified_capacity=True)
         static = _get_static_args(self.types, lattice)
         outputs = []
         for start in range(0, frames, batch_size):
@@ -974,6 +1007,10 @@ def _training_block_size(counts, default):
 def block_training_plans(datasets, config):
     """Share compatible training shapes while keeping true atom counts dynamic."""
     is_atomic = bool(config.get("atomic", False))
+    if is_atomic and config.get("use_mp"):
+        # Build all six type_blocks arrays from static type_idx in block_energy.
+        # Selected output rows depend on composition and must be known at trace time.
+        return {}
     nsel_list = [int(t) for t in config.get("nsel", ())] if is_atomic else []
     groups = {}
     for dataset in datasets:
@@ -988,8 +1025,10 @@ def block_training_plans(datasets, config):
                 capacities = np.asarray(lattice["max_nbrs"])
             elif len(images) == 1 or lattice["ortho"]:
                 copies = images if limit > 1 else ()
-                capacity = get_max_nbrs(leaf.data["coord"], leaf.data["box"], kinds, tuple(leaf.type_count),
-                                        config["rcut"] + 1e-4, lattice.get("ortho", False), copies)
+                capacity = get_max_nbrs(
+                    leaf.data["coord"], leaf.data["box"], kinds, tuple(leaf.type_count), config["rcut"] + 1e-4,
+                    lattice.get("ortho", False), copies,
+                )
                 capacities = np.asarray(capacity) + int(len(images) > 1 and not copies)
             else:
                 continue
@@ -1022,7 +1061,7 @@ def block_training_plans(datasets, config):
             tiles = tuple(map(int, np.maximum(1, (bounds + tile_size - 1) // tile_size)))
             width = tile_size * max(tiles)
             ortho = all(entry[1].get("ortho", False) for entry in entries)
-            cell = dict(lattice_cand=images, lattice_max=limit, ortho=ortho)
+            cell = dict(lattice_cand=images, lattice_max=limit, ortho=ortho, verified_capacity=True)
             template = nn.FrozenDict(
                 block_width=width,
                 lattice=cell,
@@ -1055,9 +1094,10 @@ def block_training_plans(datasets, config):
         tiles = tuple(map(int, np.maximum(1, (bounds + tile_size - 1) // tile_size)))
         width = tile_size * max(tiles)
         ortho = all(entry[1].get("ortho", False) for entry in entries)
-        cell = dict(lattice_cand=images, lattice_max=limit, ortho=ortho)
-        template = nn.FrozenDict(block_width=width, lattice=cell,
-                                 padded_atoms=blocks * block_size, tile_counts=tiles)
+        cell = dict(lattice_cand=images, lattice_max=limit, ortho=ortho, verified_capacity=True)
+        template = nn.FrozenDict(
+            block_width=width, lattice=cell, padded_atoms=blocks * block_size, tile_counts=tiles,
+        )
         if limit > 1 and ortho:
             template = template.copy({"compact_images": True})
         for kinds, lattice, _, _ in entries:
@@ -1084,11 +1124,13 @@ def planned_batch(batch, static, plans):
             batch['atomic'] = np.pad(batch['atomic'], ((0, 0), (0, sel_padding)) + extra_axes)
     return dict(batch, runtime=runtime), template
 
+
 def _get_static_args(type_idx, lattice_args):
     return nn.FrozenDict({'type_idx': tuple(type_idx),
                           'lattice': lattice_args,
                           'use_neighborlist': lattice_args['use_neighborlist'],
                           'max_nbrs': lattice_args['max_nbrs']})
+
 
 def _adjust_energy_bias(model, variables, data, bs):
     @partial(jax.jit, static_argnums=3)
@@ -1107,6 +1149,7 @@ def _adjust_energy_bias(model, variables, data, bs):
     model = DPModel(dict(model.params, Ebias=np.asarray(model.params['Ebias']) + delta))
     print('# Energy bias correction:', delta)
     return model
+
 
 def _preprocessing_variables(model, variables):
     """Pack single-device Wannier heads without changing the checkpoint."""
@@ -1184,9 +1227,11 @@ def process_long_range_subset(subset, dplr_q_atoms, dplr_q_wc, dplr_beta, dplr_r
     if use_neighborlist:
         ordered_mp = False
     lattice_args.update({'use_neighborlist': use_neighborlist,
-                         'max_nbrs': max_nbrs})
-    qatoms, qwc = dplr_charges(type_idx, dplr_q_atoms, dplr_q_wc,
-                               wc_model.params['nsel'], wc_model.params['ntypes'])
+                         'max_nbrs': max_nbrs,
+                         'verified_capacity': bool(use_neighborlist)})
+    qatoms, qwc = dplr_charges(
+        type_idx, dplr_q_atoms, dplr_q_wc, wc_model.params['nsel'], wc_model.params['ntypes'],
+    )
     static_args = _get_static_args(type_idx, lattice_args)
 
     grouped_frames = {}
